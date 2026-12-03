@@ -1019,7 +1019,8 @@ fn list_view(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &[
                 let mut open_item = crate::ui_kit::Item::action("library:menu_open", tr!("parts_library.open"), "");
                 open_item.aliases.push("library:menu_open".into());
                 let picked = if e.kind == Kind::Nx {
-                    let options = crate::ui_kit::Item::action("library:nx_import_options", tr!("Import options"), "");
+                    let mut options = crate::ui_kit::Item::action("library:nx_import_options", tr!("Import options"), "");
+                    options.aliases.push("library:nx_import_options".into());
                     crate::ui_kit::Menu::context_items(&r, &[insert_item, open_item, options])
                 } else {
                     crate::ui_kit::Menu::context_items(&r, &[insert_item, open_item])
@@ -1151,6 +1152,24 @@ mod tests {
         assert!(named.contains(&("bracket", Kind::Design)) && named.contains(&("adapter", Kind::Step)), "{named:?}");
         assert!(!named.iter().any(|(n, _)| n.contains("notes") || n.contains("hidden")), "{named:?}");
         assert!(list(&h.dir.join("missing")).is_err());
+    }
+
+    #[test]
+    fn nx_card_can_request_import_options_when_prompts_are_off() {
+        let mut h = crate::scenario::Harness::new();
+        std::fs::write(h.dir.join("Spacer.PRT"), include_bytes!("../../io/src/native_cad/fixtures/cube.prt")).unwrap();
+        h.app.preferences.ask_import_options = false;
+        control(&mut h.app, &json!({"folder": h.dir.to_string_lossy()})).unwrap();
+        h.frames(30);
+        h.step(&json!({"click": {"handle":"library:Spacer"}, "button":"right"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"library:nx_import_options"}})).unwrap();
+        h.frames(2);
+        let dialog = h.app.import_options.as_ref().expect("explicit NX options");
+        assert!(dialog.values.fields.iter().any(|f| f.param == "nx_body_state"));
+        assert!(dialog.values.fields.iter().any(|f| f.param == "nx_placement_units"));
+        h.step(&json!({"click":{"handle":"import_options:cancel"}})).unwrap();
+        assert!(h.app.session.world_state().unwrap().bodies.is_empty());
     }
 
     #[test]
