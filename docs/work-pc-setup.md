@@ -118,6 +118,15 @@ Check that the screenshot/document match your window. A configured server appear
 
 If MCP refuses a file outside its allowed folders, add `--allow-path` and the specific existing project directory to the server arguments. For example, append `'--allow-path', 'C:\CAD\MyProject'` inside the TOML `args` array, using your actual path. Do not grant a whole drive to fix one file error. See [file-access rules](mcp.md#which-files-the-agent-can-reach).
 
+## Opening NX parts and assemblies
+
+1. Keep the assembly and its referenced child `.prt` files together in one folder. Open the Parts Library, browse to that folder and right-click the top-level part. Choose **Import options**.
+2. Start with **Evaluated bodies** and **Read from file**. If a parent omits its placement units, select **Use mm if unspecified** or **Use inches if unspecified** according to the assembly's known units. This sets the scale of component translations whose units were missing.
+3. If the importer reports unresolved feature state and offers a complete saved body, choose **Allow saved body when feature state is unknown** to open that geometry. You can measure it and add new SolidCraft features. Its original NX suppression state and editable feature tree may be unavailable.
+4. After opening an assembly, check a known dimension and a component location. Save as a SolidCraft `.sc` document to retain the imported geometry and placements together.
+
+The same controls are available to MCP through `doc.open` and `file.insert_step`. For an assembly known to use millimetres and for which you accept saved bodies, pass `nx_placement_units: "mm"` and `nx_body_state: "saved"` alongside `path`. If the import reports an unresolved child, keep the error code and the child filename when reporting the part.
+
 ## Running repository checks on Windows
 
 If a repository check invokes the Windows WSL `bash.exe` stub and reports that `/bin/bash` is missing, select Git for Windows Bash explicitly in the same PowerShell session:
