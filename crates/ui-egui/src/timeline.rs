@@ -884,7 +884,20 @@ pub(crate) fn import_status(app: &SolveApp, reply: &Value) -> Option<String> {
         }
         None => return None,
     };
-    result.import_report.as_deref().map(import_summary)
+    result.import_report.as_deref().map(|report| import_report_status(report, reply))
+}
+
+/// The geometry report accounts for its own warnings. A file can also explain a separate
+/// import decision, such as bringing in the saved body after its features could not be rebuilt.
+fn import_report_status(report: &ImportReport, reply: &Value) -> String {
+    let summary = import_summary(report);
+    let Some(warnings) = reply["warnings"].as_array() else { return summary };
+    let details: std::collections::HashSet<&str> = report.issues.iter().map(|issue| issue.detail.as_str()).collect();
+    let notice = warnings.iter().filter_map(Value::as_str).find(|w| !w.is_empty() && !details.contains(w));
+    match (notice, report.issues.first()) {
+        (Some(reason), Some(issue)) => format!("{reason}\n{summary}\n{}", issue.detail),
+        _ => summary,
+    }
 }
 
 /// The status line after an open or an import that warns: the import's summary
@@ -1947,6 +1960,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(super::import_summary(&repaired), "Small flaws were repaired in 1 part.");
+        let repair = &repaired.issues[0].detail;
+        let reason = "the feature history was not rebuilt, so the file's solids were imported instead: the NX expressions have no feature references";
+        let summary = super::import_report_status(&repaired, &json!({"warnings": [repair, reason]}));
+        assert_eq!(summary, format!("{reason}\nSmall flaws were repaired in 1 part.\n{repair}"));
+        let repair_only = super::import_report_status(&repaired, &json!({"warnings": [repair]}));
+        assert_eq!(repair_only, "Small flaws were repaired in 1 part.");
     }
 
     #[test]
