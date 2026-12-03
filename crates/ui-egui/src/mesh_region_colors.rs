@@ -20,7 +20,7 @@ type ColoredGroups = Vec<(u8, Arc<SharedTris>)>;
 /// Keep unassigned facets neutral. Nearby IDs get separated hues, even where region sizes differ greatly.
 pub(crate) fn color(code: u8) -> egui::Color32 {
     if code == 0 {
-        return egui::Color32::from_gray(115);
+        return solidcraft_theme::Tokens::get().text_dim;
     }
     let h = ((f32::from(code) - 1.) * 0.618034 + 0.56).fract();
     egui::ecolor::Hsva::new(h, 0.65 + 0.11 * f32::from(code % 2), 0.91, 1.).into()
@@ -78,6 +78,7 @@ impl RegionColors {
             look: InstanceLook::Opaque,
             levels: Vec::new(),
             closed: false,
+            edges: None,
         };
         draw.place(rows, color);
         draw

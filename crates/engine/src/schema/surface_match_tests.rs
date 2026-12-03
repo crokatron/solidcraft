@@ -1,5 +1,6 @@
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 
 use super::MatchSurfaceParams;
 use crate::Session;
@@ -50,6 +51,47 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<MatchSurfaceParams>(),
         &["body", "cross_scale", "edges", "faces", "name", "order", "participants", "reverse_target", "source_edges", "target"],
     );
+}
+
+#[test]
+fn bounded_match_options_have_typed_range_and_shape_contracts() {
+    let schema = input_schema_for::<MatchSurfaceParams>();
+    let schema = schema.as_value();
+    let base = json!({"body":"Skin","target":"Neighbour","edges":[[1,2,3]]});
+    for scale in [0.000001, 1., 100.] {
+        let mut input = base.clone();
+        input["source_edges"] = json!([[4, 5, 6]]);
+        input["cross_scale"] = json!(scale);
+        input["reverse_target"] = json!(false);
+        input["order"] = json!("g0");
+        assert!(conforms(schema, schema, &input), "{input}");
+        let decoded: MatchSurfaceParams = serde_json::from_value(input).unwrap();
+        assert_eq!(decoded.cross_scale.unwrap().0, scale);
+        assert_eq!(decoded.source_edges.unwrap().0, [Vec3::new(4., 5., 6.)]);
+        assert_eq!(decoded.reverse_target, Some(false));
+    }
+    for (key, invalid) in [
+        ("cross_scale", json!(0)),
+        ("cross_scale", json!(-1)),
+        ("cross_scale", json!(100.01)),
+        ("cross_scale", json!("1")),
+        ("source_edges", json!([[1, 2]])),
+        ("source_edges", json!([[1, 2, 3], [4, 5, 6]])),
+        ("source_edges", json!([[1e10, 2, 3]])),
+        ("reverse_target", json!("yes")),
+    ] {
+        let mut input = base.clone();
+        input[key] = invalid;
+        assert!(!conforms(schema, schema, &input), "{input}");
+        assert!(serde_json::from_value::<MatchSurfaceParams>(input.clone()).is_err(), "{input}");
+    }
+    let mut unknown = base.clone();
+    unknown["cross_scal"] = json!(1);
+    assert!(!conforms(schema, schema, &unknown), "unknown option spelling remains refused");
+    let mut legacy = base;
+    legacy["source_edges"] = json!([]);
+    assert!(conforms(schema, schema, &legacy));
+    assert!(serde_json::from_value::<MatchSurfaceParams>(legacy).unwrap().source_edges.unwrap().0.is_empty());
 }
 
 /// A call that fails today gets the same message in strict. The handler looks both bodies up

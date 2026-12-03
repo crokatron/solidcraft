@@ -1,5 +1,6 @@
 //! The design's first part is grounded; dragging a free part moves it (#2804).
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -353,8 +354,8 @@ fn a_move_its_joints_undo_names_the_joint_in_a_repeated_assembly() {
 
 #[test]
 fn coordinate_frame_delta_matches_origin_and_all_axes_and_refuses_nonrigid_frames() {
-    use solidcore_record::Vec3;
     use solidcraft_doc::{IDENTITY, mat_mul, rigid};
+    use solidcraft_kernel::api::record::Vec3;
     let source = rigid(Vec3::new(7., -4., 12.), Vec3::ZERO, Vec3::new(1., 2., 3.), 0.7);
     let target = rigid(Vec3::new(-8., 2., 19.), Vec3::ZERO, Vec3::X, std::f64::consts::PI);
     let delta = crate::origins::frame_delta(&source, &target).unwrap();
@@ -374,10 +375,10 @@ fn coordinate_frame_delta_matches_origin_and_all_axes_and_refuses_nonrigid_frame
 
 #[test]
 fn coordinate_frames_include_named_csys_and_planes_in_nested_pending_placements() {
-    use solidcore_record::{Plane, Vec3};
     use solidcraft_doc::joints::{JointOrigin, NamedOrigin, Snap};
     use solidcraft_doc::{FeatureKind, PlaneRef, mat_mul, rigid};
     use solidcraft_geom::prelude::*;
+    use solidcraft_kernel::api::record::{Plane, Vec3};
     let mut s = Session::default();
     let parent = run(&mut s, "component.create", json!({"name":"Parent","grounded":false}));
     let parent_occ = parent["occurrence"].as_u64().unwrap();
@@ -390,6 +391,7 @@ fn coordinate_frames_include_named_csys_and_planes_in_nested_pending_placements(
     let feature = s.doc_mut().add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane } }, Some("Mounting frame")).unwrap();
     s.doc_mut().feature_mut(feature).unwrap().component = child_component;
     s.doc_mut().assembly.origins.push(NamedOrigin {
+        export_frame: false,
         name: "My CSYS".into(),
         origin: JointOrigin::new(child_occ, Snap::Frame { origin: Vec3::new(4., 5., 6.), z: Vec3::X, x: Some(Vec3::Y) }),
     });
@@ -447,7 +449,7 @@ fn move_apply_captures_only_the_selected_component_and_undo_restores_its_preview
 #[test]
 fn geometry_handle_snaps_follow_nested_pending_placements() {
     use crate::geometry_snap::{GeometryKind, GeometryPick, SnapMode};
-    use solidcore_record::brep::Curve;
+    use solidcraft_kernel::api::record::brep::Curve;
     let mut s = Session::default();
     let parent = run(&mut s, "component.create", json!({"name":"Snap Parent","grounded":false}))["occurrence"].as_u64().unwrap();
     let child = run(&mut s, "component.create", json!({"name":"Snap Child","grounded":false}))["occurrence"].as_u64().unwrap();
@@ -484,7 +486,7 @@ fn geometry_handle_snaps_follow_nested_pending_placements() {
 #[test]
 fn geometry_handle_face_and_circle_samples_keep_analytic_normals() {
     use crate::geometry_snap::{GeometryKind, GeometryPick, SnapMode};
-    use solidcore_record::brep::{Curve, Surface};
+    use solidcraft_kernel::api::record::brep::{Curve, Surface};
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"diameter":10,"height":20,"base":[0,0,0]}));
     let world = s.world_state().unwrap();
@@ -530,7 +532,7 @@ fn geometry_handle_virtual_intersection_and_axis_flip_are_true_3d() {
 #[test]
 fn geometry_handle_face_centers_use_bounded_axis_and_follow_component_moves() {
     use crate::geometry_snap::{GeometryKind, GeometryPick, SnapMode};
-    use solidcore_record::brep::Surface;
+    use solidcraft_kernel::api::record::brep::Surface;
     for (command, params) in [
         ("solid.cylinder", json!({"diameter":10,"height":20,"base":[3,4,5]})),
         ("solid.cone", json!({"radius":10,"top_radius":4,"height":20,"base":[3,4,5]})),
@@ -544,19 +546,55 @@ fn geometry_handle_face_centers_use_bounded_axis_and_follow_component_moves() {
         let world = s.world_state().unwrap();
         let body = &world.bodies[0];
         let index = body.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. } | Surface::Cone { .. })).unwrap();
-        let pick = GeometryPick { body:body.name.clone(), kind:GeometryKind::Face, index:Some(index), point:[0.,0.,0.] };
+        let pick = GeometryPick { body: body.name.clone(), kind: GeometryKind::Face, index: Some(index), point: [0., 0., 0.] };
         let before = s.doc.to_json();
         let pending = s.pending_moves.clone();
         let snap = s.geometry_snap(&pick, SnapMode::Center).unwrap();
-        near(snap.point, [115.,204.,297.]);
+        near(snap.point, [115., 204., 297.]);
         // Cone carriers may reverse their canonical axis; either sign is coaxial.
         let direction = snap.direction.unwrap();
-        near([direction[0].abs(),direction[1].abs(),direction[2].abs()], [1.,0.,0.]);
-        let other_hint = GeometryPick { point:[500.,-300.,14.], ..pick.clone() };
+        near([direction[0].abs(), direction[1].abs(), direction[2].abs()], [1., 0., 0.]);
+        let other_hint = GeometryPick { point: [500., -300., 14.], ..pick.clone() };
         near(s.geometry_snap(&other_hint, SnapMode::Center).unwrap().point, snap.point);
         let queried = run(&mut s, "model.geometry_snap", json!({"pick":pick,"mode":"center"}));
         near(serde_json::from_value(queried["point"].clone()).unwrap(), snap.point);
         assert_eq!(s.doc.to_json(), before);
         assert_eq!(s.pending_moves, pending);
+    }
+}
+
+/// #8197: `file.insert_step` names a component `cap` and its occurrence `cap:1`; a script that
+/// gives the component's name to an occurrence command gets that one occurrence.
+#[test]
+fn an_occurrence_command_takes_the_name_of_a_component_with_one_occurrence() {
+    let mut s = Session::default();
+    part(&mut s, "Base", [0.0, 0.0, 0.0]);
+    let (_, cap) = part(&mut s, "cap", [20.0, 0.0, 0.0]);
+    run(&mut s, "occurrence.move", json!({"occurrence": "cap", "translate": [0, 10, 0]}));
+    near(origin(&s, &[cap]), [0.0, 10.0, 0.0]);
+}
+
+#[test]
+fn a_component_with_several_occurrences_is_refused_by_name_and_the_error_lists_them() {
+    let mut s = Session::default();
+    part(&mut s, "Base", [0.0, 0.0, 0.0]);
+    let (component, first) = part(&mut s, "cap", [20.0, 0.0, 0.0]);
+    run(&mut s, "occurrence.copy", json!({"component": "cap", "translate": [0, 30, 0]}));
+    let names: Vec<String> = s.doc.occurrences.iter().filter(|o| o.component == component).map(|o| o.name.clone()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    let e = s.execute("occurrence.move", &json!({"occurrence": "cap", "translate": [0, 10, 0]})).unwrap_err().to_string();
+    assert!(e.contains("no occurrence `cap`") && names.iter().all(|n| e.contains(&format!("`{n}`"))), "{e}");
+    near(origin(&s, &[first]), [0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn an_unknown_name_or_a_number_that_is_no_occurrence_stays_a_plain_refusal() {
+    let mut s = Session::default();
+    part(&mut s, "Base", [0.0, 0.0, 0.0]);
+    let (component, _) = part(&mut s, "cap", [20.0, 0.0, 0.0]);
+    let missing = 90_000 + component;
+    for (given, want) in [(json!("nothing"), "no occurrence `nothing`"), (json!(missing), &format!("no occurrence `{missing}`"))] {
+        let e = s.execute("occurrence.move", &json!({"occurrence": given, "translate": [0, 10, 0]})).unwrap_err().to_string();
+        assert!(e.ends_with(want), "{e}");
     }
 }

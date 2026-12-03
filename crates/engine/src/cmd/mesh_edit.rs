@@ -8,8 +8,8 @@ use crate::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::{FeatureKind, MeshData, apply_point, mat_inverse};
+use solidcraft_kernel::api::record::Vec3;
 
 mod alignment;
 mod cloud_copy;
@@ -20,12 +20,12 @@ mod facet_mask;
 mod facets;
 mod region;
 mod remesh;
+mod saved_regions;
 use region::{Region, RegionResult, delete_region, isolate_region, select_region};
-mod fit_plane;
-mod heal;
-pub(super) use fit_plane::principal_axes;
 mod fit_cylinder;
+mod fit_plane;
 mod fit_surface;
+mod heal;
 mod symmetry;
 
 #[derive(Deserialize, JsonSchema)]
@@ -112,7 +112,7 @@ fn inspect_topology(s: &mut Session, p: &Value) -> Result<Value> {
     let report = source.mesh.scan_topology().map_err(|e| bad(id, e.to_string()))?;
     Ok(json!(TopologyReport {
         body: source.name,
-        triangles: report.triangles,
+        triangles: source.mesh.triangle_count(),
         boundary_edges: report.boundary_edges,
         nonmanifold_edges: report.nonmanifold_edges,
         winding_conflicts: report.winding_conflicts,
@@ -120,6 +120,27 @@ fn inspect_topology(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("mesh.region.save", "Save Scan Region", crate::checked!("mesh.region.save", saved_regions::save))
+        .icon("save").doc_only().contract(&TypedContract::<saved_regions::Save>::new()).output(output_schema_for::<saved_regions::Info>)
+        .params("name, body, ranges: sorted inclusive source-facet intervals, revision: token from document.revision; save a persistent named selection, refusing an existing name"),
+    CommandSpec::new("mesh.region.list", "Saved Scan Regions", crate::checked!("mesh.region.list", saved_regions::list))
+        .icon("inspect").noundo().contract(&TypedContract::<saved_regions::List>::new()).output(output_schema_for::<saved_regions::Listed>)
+        .params("body?: scan name; list saved regions, hidden flags, compact ranges and explicit stale-source reasons"),
+    CommandSpec::new("mesh.region.recall", "Recall Scan Region", crate::checked!("mesh.region.recall", saved_regions::recall))
+        .icon("inspect").noundo().contract(&TypedContract::<saved_regions::Named>::new()).output(output_schema_for::<saved_regions::Info>)
+        .params("name; return reusable facet ranges and current revision, refusing a missing or topology-changed scan"),
+    CommandSpec::new("mesh.region.rename", "Rename Scan Region", crate::checked!("mesh.region.rename", saved_regions::rename))
+        .icon("edit").doc_only().contract(&TypedContract::<saved_regions::Rename>::new()).output(output_schema_for::<saved_regions::Listed>)
+        .params("name, new_name; rename a persistent region without changing its geometry or membership"),
+    CommandSpec::new("mesh.region.remove", "Remove Saved Scan Region", crate::checked!("mesh.region.remove", saved_regions::remove))
+        .icon("delete").doc_only().contract(&TypedContract::<saved_regions::Named>::new()).output(output_schema_for::<saved_regions::Removed>)
+        .params("name; remove the saved selection, keeping the scan geometry intact"),
+    CommandSpec::new("mesh.region.visibility", "Show/Hide Scan Region", crate::checked!("mesh.region.visibility", saved_regions::visibility))
+        .icon("eye").doc_only().contract(&TypedContract::<saved_regions::Visibility>::new()).output(output_schema_for::<saved_regions::Info>)
+        .params("name, hidden: bool; persist a region display-visibility flag; refuses stale regions"),
+    CommandSpec::new("mesh.region.combine", "Combine Scan Regions", crate::checked!("mesh.region.combine", saved_regions::combine))
+        .icon("component").doc_only().contract(&TypedContract::<saved_regions::Combine>::new()).output(output_schema_for::<saved_regions::Info>)
+        .params("names: saved regions of one current scan, name: new region name; combine facet membership without duplicates, leaving the originals"),
     CommandSpec::new("mesh.symmetry_plane", "Define Scan Mirror Plane", crate::checked!("mesh.symmetry_plane", symmetry::run))
         .icon("mirror").contract(&TypedContract::<symmetry::Args>::new()).output(output_schema_for::<symmetry::Output>)
         .params("Define a named mirror datum linked to a scan body. Supply explicit world origin and normal, or at least three corresponding left/right world point pairs. Reports reflected-pair RMS and maximum error; no automatic whole-scan symmetry claim."),
@@ -140,16 +161,16 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("Create an independent embedded point cloud from the distinct vertices used by an imported scan body. Optional name."),
     CommandSpec::new("mesh.copy_facet_cloud","Copy Lasso Patch",crate::checked!("mesh.copy_facet_cloud",cloud_copy::facets))
         .icon("point_cloud").contract(&TypedContract::<cloud_copy::Patch>::new()).output(output_schema_for::<cloud_copy::Copied>)
-        .params("Copy the unique vertices of a source facet mask to an independent embedded point cloud. Supply body, ordered inclusive index ranges, revision, and optional name."),
+        .params("Copy the unique vertices of a source facet mask to an independent embedded point cloud. Supply body, ordered inclusive index ranges, revision from document.revision, and optional name."),
     CommandSpec::new("pointcloud.copy_snippet","Copy Point Snippet",crate::checked!("pointcloud.copy_snippet",cloud_copy::snippet))
         .icon("point_cloud").contract(&TypedContract::<cloud_copy::Snippet>::new()).output(output_schema_for::<cloud_copy::Copied>)
-        .params("Copy selected visible points and their properties to an independent embedded cloud. Supply cloud id or name, ordered inclusive point ranges, revision, and optional name."),
+        .params("Copy selected visible points and their properties to an independent embedded cloud. Supply cloud id or name, ordered inclusive point ranges, revision from document.revision, and optional name."),
     CommandSpec::new("mesh.delete_facets","Lasso Delete",crate::checked!("mesh.delete_facets",facet_mask::delete))
         .icon("delete").contract(&TypedContract::<facet_mask::Args>::new()).output(output_schema_for::<EditResult>)
-        .params("Delete selected source triangles from a scan. Supply ordered inclusive index ranges and the original session revision."),
+        .params("Delete selected source triangles from a scan. Supply ordered inclusive index ranges and the token from document.revision when selected."),
     CommandSpec::new("mesh.isolate_facets","Lasso Isolate",crate::checked!("mesh.isolate_facets",facet_mask::isolate))
         .icon("selection").contract(&TypedContract::<facet_mask::Args>::new()).output(output_schema_for::<EditResult>)
-        .params("Keep only selected source triangles from a scan, with ordered inclusive ranges and the original session revision."),
+        .params("Keep only selected source triangles from a scan, with ordered inclusive ranges and the token from document.revision when selected."),
     CommandSpec::new("mesh.auto_regions", "Detect Regions", crate::checked!("mesh.auto_regions", auto_regions::run))
         .icon("selection").noundo().contract(&TypedContract::<auto_regions::Args>::new()).output(output_schema_for::<auto_regions::Output>)
         .params("Detect connected regions across the entire imported scan. Set angle in degrees to control the normal-angle threshold. Region results refer to the original triangles."),
@@ -192,7 +213,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("mesh.fit_surface", "Fit Scan Surface", crate::checked!("mesh.fit_surface", fit_surface::run))
         .at("MESH", "REGIONS").icon("surface_patch")
         .contract(&TypedContract::<fit_surface::Args>::new()).output(output_schema_for::<fit_surface::FitResult>)
-        .params("Fit a bounded CAD sheet to a connected scan region or lasso facet ranges. kind: plane|cylinder|cone|freeform; body; point/triangle/auto_region and angle, or ranges with revision; tolerance?: sampled target mm; flow?: world U direction; fairing?:0..1; name?. Keeps source scan appearance untouched. Reports sampled error, not a continuous deviation certificate."),
+        .params("Fit a bounded CAD sheet to a connected scan region or lasso facet ranges. kind: plane|cylinder|cone|freeform; body; point/triangle/auto_region and angle, or ranges with required revision from document.revision; tolerance?: sampled target mm; flow?: world U direction; fairing?:0..1; name?. Keeps source scan appearance untouched. Reports sampled error, not a continuous deviation certificate."),
     CommandSpec::new("mesh.fit_surface.refit", "Refit Scan Surface", crate::checked!("mesh.fit_surface.refit", fit_surface::refit))
         .icon("surface_patch").contract(&TypedContract::<fit_surface::Refit>::new()).output(output_schema_for::<fit_surface::FitResult>)
         .params("feature: fitted surface id; kind?,tolerance?,boundary_tolerance?,flow?,fairing?. Refit the saved selection, preserving feature identity. Refuses stale scan selections. Activate the owning component first."),
@@ -293,13 +314,13 @@ pub(super) fn edit(
 ) -> Result<Value> {
     let Source { name, feature, index, mesh, frame } = source(s, id, name)?;
     let mut mesh = mesh.clone();
-    let old = mesh.triangles.len() / 3;
+    let old = mesh.triangle_count();
     work(&mut mesh, &frame)?;
     let result = json!(EditResult {
         body: name,
         feature,
         triangles_before: old,
-        triangles_after: mesh.triangles.len() / 3,
+        triangles_after: mesh.triangle_count(),
         vertices_after: mesh.positions.len() / 3
     });
     let slot = s

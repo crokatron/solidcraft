@@ -1,0 +1,30 @@
+{
+  "en": {
+    "deviation.title": "CAD to Scan Deviation",
+    "deviation.help": "Measure your scan against an exact CAD body. Work continues in the viewport while measurements run.",
+    "deviation.scan": "Scan",
+    "deviation.cad": "Reference CAD body",
+    "deviation.tolerance": "Tolerance",
+    "deviation.samples": "Surface samples",
+    "deviation.signed": "Signed solid distance",
+    "deviation.signed_help": "Positive outside CAD material; negative inside. Turn this off for an open surface sheet.",
+    "deviation.measure": "Measure deviation",
+    "deviation.processing": "Measuring exact CAD boundaries…",
+    "deviation.worker_failed": "The measurement worker stopped. Run the measurement again.",
+    "deviation.changed": "The document changed during measurement. Run the measurement again.",
+    "deviation.stale": "Out of date: the document changed. Measure again.",
+    "deviation.rms": "RMS error",
+    "deviation.max": "Maximum measured error",
+    "deviation.mean": "Mean signed distance",
+    "deviation.coverage": "Successfully measured samples",
+    "deviation.within": "Requested samples within tolerance",
+    "deviation.measured": "Measured / requested",
+    "deviation.sample_warning": "Dots show measured locations only. Areas between samples are unmeasured; this is not a continuous maximum-error guarantee. Click a dot to inspect its exact nearest CAD point.",
+    "deviation.show_samples": "Show measured samples",
+    "deviation.selected": "Selected sample",
+    "deviation.use_sample": "Use selected sample as probe",
+    "deviation.probe": "World point probe",
+    "deviation.probe_button": "Measure point",
+    "deviation.clear": "Clear measurements"
+  }
+}

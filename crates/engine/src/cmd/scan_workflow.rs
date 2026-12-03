@@ -32,7 +32,7 @@ fn inventory(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!(Inventory {
         meshes: state.bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect(),
         cad_bodies: state.bodies.iter().filter(|b| !b.body.is_mesh()).map(|b| b.name.clone()).collect(),
-        revision: s.revision,
-        cad_to_scan_deviation_available: false,
+        revision: s.design_revision(),
+        cad_to_scan_deviation_available: true,
     }))
 }

@@ -9,8 +9,8 @@ use crate::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
-use solidcraft_geom::{Mesh, compare::TriangleTree, prelude::*};
+use solidcraft_geom::{Mesh, compare::TriangleTree};
+use solidcraft_kernel::api::record::Vec3;
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Params {
@@ -37,37 +37,204 @@ struct Report {
     overlay: Vec<Overlay>,
 }
 const ID: &str = "mesh.compare_scans";
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CadParams {
+    body: String,
+    reference: String,
+    samples: Option<usize>,
+    tolerance: Option<f64>,
+    signed: Option<bool>,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ProbeParams {
+    reference: String,
+    point: [f64; 3],
+    signed: Option<bool>,
+}
+#[derive(Serialize, JsonSchema)]
+struct CadSample {
+    point: [f64; 3],
+    nearest: [f64; 3],
+    distance_mm: f64,
+}
+#[derive(Serialize, JsonSchema)]
+struct CadReport {
+    body: String,
+    reference: String,
+    method: String,
+    sign_convention: String,
+    requested_samples: usize,
+    measured_samples: usize,
+    failed_samples: usize,
+    measured_coverage_percent: f64,
+    within_tolerance_percent: f64,
+    tolerance_mm: f64,
+    mean_signed_mm: f64,
+    mean_absolute_mm: f64,
+    rms_mm: f64,
+    max_absolute_mm: f64,
+    min_mm: f64,
+    max_mm: f64,
+    samples: Vec<CadSample>,
+}
+#[derive(Serialize, JsonSchema)]
+struct CadProbe {
+    reference: String,
+    method: String,
+    sign_convention: String,
+    #[serde(flatten)]
+    sample: CadSample,
+}
 pub(super) static COMMANDS:&[CommandSpec]=&[
+    CommandSpec::new("scan.compare_cad", "CAD to Scan Deviation", crate::checked!("scan.compare_cad", compare_cad))
+        .icon("inspect").noundo().contract(&TypedContract::<CadParams>::new()).output(output_schema_for::<CadReport>)
+        .params("body: scan, reference: exact CAD body; samples 1–4096 (default 512), tolerance mm (default 1), signed? (default true for solids, false for sheets). Area-stratified scan samples use exact trimmed CAD closest-point solves. Signed positive is outside CAD material, negative inside; report explicit failed-sample and tolerance coverage. No mesh approximation of CAD and no continuous maximum-error certificate."),
+    CommandSpec::new("scan.probe_cad", "Probe CAD Deviation", crate::checked!("scan.probe_cad", probe_cad))
+        .icon("inspect").noundo().contract(&TypedContract::<ProbeParams>::new()).output(output_schema_for::<CadProbe>)
+        .params("reference: exact CAD body, point: finite world [x,y,z], signed?; exact trimmed-surface nearest point and signed distance (outside positive, material inside negative). Open sheets support unsigned distance only."),
     CommandSpec::new(ID,"Compare Scans",crate::checked!("mesh.compare_scans",compare_scans)).icon("inspect").noundo().contract(&TypedContract::<Params>::new()).output(output_schema_for::<Report>).params("Unsigned distances from area-stratified samples on body to the full reference triangle surface in world coordinates. tolerance in mm (default 1), samples 1 to 65536 (default 4096). coverage_percent is the fraction within tolerance. Overlay includes up to 512 sampled world points and distances."),
 ];
 
-fn tri_area(t: [Vec3; 3]) -> f64 {
-    (t[1] - t[0]).cross(t[2] - t[0]).len() * 0.5
-}
-fn surface_samples(mesh: &Mesh, count: usize) -> Vec<Vec3> {
-    let triangles = || mesh.triangles.iter().filter_map(|f| mesh.tri(f));
-    let total: f64 = triangles().map(tri_area).sum();
-    if !total.is_finite() || total <= 0. {
-        return vec![];
+fn cad_sign(body: &solidcraft_kernel::Body, requested: Option<bool>, id: &str) -> Result<bool> {
+    if body.is_mesh() {
+        return Err(bad(id, "the reference must be an exact CAD body, not a scan mesh"));
     }
-    let mut out = Vec::with_capacity(count);
-    let mut cumulative = 0.;
-    for t in triangles() {
-        let area = tri_area(t);
-        if area <= 0. {
+    let signed = requested.unwrap_or(!body.is_surface());
+    if signed && body.is_surface() {
+        return Err(bad(id, "an open CAD sheet has no material inside/outside; use signed:false"));
+    }
+    Ok(signed)
+}
+fn convention(signed: bool) -> String {
+    if signed {
+        "positive outside CAD material; negative inside; boundary zero".into()
+    } else {
+        "unsigned distance to the trimmed CAD boundary".into()
+    }
+}
+fn signed_distance(distance: f64, class: Option<solidcraft_kernel::PointClass>) -> f64 {
+    match class {
+        Some(solidcraft_kernel::PointClass::Inside) => -distance,
+        Some(solidcraft_kernel::PointClass::OnBoundary) => 0.,
+        _ => distance,
+    }
+}
+fn compare_cad(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = "scan.compare_cad";
+    let args: CadParams = serde_json::from_value(p.clone()).map_err(|e| bad(id, e.to_string()))?;
+    let count = args.samples.unwrap_or(512);
+    if !(1..=4096).contains(&count) {
+        return Err(bad(id, "samples must be from 1 through 4096"));
+    }
+    let tolerance = args.tolerance.unwrap_or(1.);
+    if !tolerance.is_finite() || tolerance < 0. {
+        return Err(bad(id, "tolerance must be finite and nonnegative"));
+    }
+    let world = s.world_state()?;
+    let scan = world.body(&args.body).filter(|b| b.body.is_mesh()).ok_or_else(|| bad(id, "body must name a scan mesh"))?;
+    let cad = world.body(&args.reference).ok_or_else(|| bad(id, "reference CAD body is missing"))?;
+    let signed = cad_sign(&cad.body, args.signed, id)?;
+    let points = surface_samples(&scan.mesh(), count).map_err(|e| bad(id, e))?;
+    if points.len() != count {
+        return Err(bad(id, "scan has no measurable triangle surface"));
+    }
+    let faces: Vec<_> = (0..cad.body.record().faces.len()).collect();
+    let edges: Vec<_> = (0..cad.body.record().edges.len()).collect();
+    let classes =
+        if signed { Some(cad.body.classify_points(&points).map_err(|e| bad(id, format!("CAD material classification failed: {e}")))?) } else { None };
+    let solved = solidcraft_kernel::map_on_threads(&points, 16, |point| cad.body.closest_to_point(&faces, &edges, [point.x, point.y, point.z]));
+    let mut samples = Vec::with_capacity(count);
+    let mut sum = 0.;
+    let mut absolute = 0.;
+    let mut squares = 0.;
+    let mut maximum = 0.0_f64;
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    let mut within = 0;
+    for (i, result) in solved.into_iter().enumerate() {
+        let Some(Ok(Some(hit))) = result else { continue };
+        if !hit.distance.is_finite() || hit.distance < 0. || hit.to.iter().any(|v| !v.is_finite()) {
             continue;
         }
-        cumulative += area;
-        while out.len() < count && (out.len() as f64 + 0.5) * total / (count as f64) <= cumulative {
-            // Low-discrepancy barycentric positions distribute samples inside large facets.
-            let i = (out.len() + 1) as f64;
-            let r = (i * 0.7548776662466927).fract().sqrt();
-            let v = (i * 0.5698402909980532).fract();
-            out.push(t[0] * (1. - r) + t[1] * (r * (1. - v)) + t[2] * (r * v));
-        }
+        let class = classes.as_ref().and_then(|v| v.get(i)).copied();
+        let distance = signed_distance(hit.distance, class);
+        sum += distance;
+        absolute += distance.abs();
+        squares += distance * distance;
+        maximum = maximum.max(distance.abs());
+        min = min.min(distance);
+        max = max.max(distance);
+        within += usize::from(distance.abs() <= tolerance);
+        let point = points.get(i).ok_or_else(|| bad(id, "sample identity was lost"))?;
+        samples.push(CadSample { point: [point.x, point.y, point.z], nearest: hit.to, distance_mm: distance });
     }
-    out
+    if samples.is_empty() {
+        return Err(bad(id, "the exact CAD closest-point solve could not measure any scan samples"));
+    }
+    let measured = samples.len();
+    Ok(json!(CadReport {
+        body: args.body,
+        reference: args.reference,
+        method: "exact trimmed CAD boundary closest-point solve; sampled scan surface".into(),
+        sign_convention: convention(signed),
+        requested_samples: count,
+        measured_samples: measured,
+        failed_samples: count - measured,
+        measured_coverage_percent: 100. * measured as f64 / count as f64,
+        within_tolerance_percent: 100. * within as f64 / count as f64,
+        tolerance_mm: tolerance,
+        mean_signed_mm: sum / measured as f64,
+        mean_absolute_mm: absolute / measured as f64,
+        rms_mm: (squares / measured as f64).sqrt(),
+        max_absolute_mm: maximum,
+        min_mm: min,
+        max_mm: max,
+        samples,
+    }))
 }
+fn probe_cad(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = "scan.probe_cad";
+    let args: ProbeParams = serde_json::from_value(p.clone()).map_err(|e| bad(id, e.to_string()))?;
+    if args.point.iter().any(|v| !v.is_finite()) {
+        return Err(bad(id, "point must be finite world coordinates"));
+    }
+    let world = s.world_state()?;
+    let cad = world.body(&args.reference).ok_or_else(|| bad(id, "reference CAD body is missing"))?;
+    let signed = cad_sign(&cad.body, args.signed, id)?;
+    let faces: Vec<_> = (0..cad.body.record().faces.len()).collect();
+    let edges: Vec<_> = (0..cad.body.record().edges.len()).collect();
+    let hit = cad
+        .body
+        .closest_to_point(&faces, &edges, args.point)
+        .map_err(|e| bad(id, e.to_string()))?
+        .ok_or_else(|| bad(id, "CAD closest-point solve found no boundary"))?;
+    if !hit.distance.is_finite() || hit.distance < 0. || hit.to.iter().any(|v| !v.is_finite()) {
+        return Err(bad(id, "CAD closest-point solve returned an invalid distance"));
+    }
+    let class = if signed {
+        Some(cad.body.classify_point(Vec3::new(args.point[0], args.point[1], args.point[2])).map_err(|e| bad(id, e.to_string()))?)
+    } else {
+        None
+    };
+    Ok(json!(CadProbe {
+        reference: args.reference,
+        method: "exact trimmed CAD boundary closest-point solve".into(),
+        sign_convention: convention(signed),
+        sample: CadSample { point: args.point, nearest: hit.to, distance_mm: signed_distance(hit.distance, class) }
+    }))
+}
+
+fn surface_samples(mesh: &Mesh, count: usize) -> std::result::Result<Vec<Vec3>, &'static str> {
+    solidcraft_kernel::scan_edit_geometry::surface_samples(
+        mesh.triangle_indices(),
+        |i| mesh.positions.get(i as usize).map(|p| [p.x, p.y, p.z]),
+        count,
+    )
+    .map(|points| points.into_iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect())
+}
+
 fn compare_scans(s: &mut Session, p: &Value) -> Result<Value> {
     let a: Params = serde_json::from_value(p.clone()).map_err(|e| bad(ID, e.to_string()))?;
     let count = a.samples.unwrap_or(4096);
@@ -85,7 +252,7 @@ fn compare_scans(s: &mut Session, p: &Value) -> Result<Value> {
     let get = |n: &str| state.body(n).filter(|b| b.body.is_mesh()).map(|b| b.mesh()).ok_or_else(|| bad(ID, format!("select an imported scan: {n}")));
     let source = get(&a.body)?;
     let reference = get(&a.reference)?;
-    let points = surface_samples(&source, count);
+    let points = surface_samples(&source, count).map_err(|e| bad(ID, e))?;
     if points.len() != count {
         return Err(bad(ID, "source scan has no measurable surface area"));
     }
@@ -159,5 +326,51 @@ mod tests {
             assert_eq!(r["coverage_percent"].as_f64().unwrap(), expected);
         }
         assert_eq!(original, s.doc.to_json());
+    }
+    #[test]
+    fn exact_cad_probe_reports_signed_trimmed_boundary_distance() {
+        let mut s = Session::new(Document::default());
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[0,0,0],"body_name":"CAD"})).unwrap();
+        let before = s.doc.to_json();
+        for (point, expected) in [([5., 5., 12.], 2.), ([5., 5., 5.], -5.), ([12., 13., 5.], 13.0_f64.sqrt()), ([5., 5., 10.], 0.)] {
+            let report = s.execute("scan.probe_cad", &json!({"reference":"CAD","point":point})).unwrap();
+            assert!((report["distance_mm"].as_f64().unwrap() - expected).abs() < 1e-6, "{report}");
+        }
+        let unsigned = s.execute("scan.probe_cad", &json!({"reference":"CAD","point":[5.,5.,5.],"signed":false})).unwrap();
+        assert!((unsigned["distance_mm"].as_f64().unwrap() - 5.).abs() < 1e-6);
+        assert_eq!(before, s.doc.to_json());
+    }
+    #[test]
+    fn sampled_exact_cad_deviation_reports_coverage_and_preserves_document() {
+        let mut doc = Document::default();
+        doc.add_feature(
+            FeatureKind::MeshImport {
+                file: "safe.obj".into(),
+                meshes: vec![MeshData {
+                    name: "Scan".into(),
+                    positions: vec![2., 2., 12., 8., 2., 12., 2., 8., 12.].into(),
+                    triangles: vec![0, 1, 2].into(),
+                    color: None,
+                    appearance: None,
+                    corner_normals: Default::default(),
+                }],
+            },
+            None,
+        )
+        .unwrap();
+        doc.features[0].body_names = vec!["Scan".into()];
+        let mut s = Session::new(doc);
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[0,0,0],"body_name":"CAD"})).unwrap();
+        let before = s.doc.to_json();
+        for (tolerance, expected) in [(1., 0.), (3., 100.)] {
+            let r = s.execute("scan.compare_cad", &json!({"body":"Scan","reference":"CAD","samples":32,"tolerance":tolerance})).unwrap();
+            assert_eq!(r["measured_samples"], 32);
+            assert_eq!(r["failed_samples"], 0);
+            assert_eq!(r["within_tolerance_percent"], expected);
+            assert!((r["rms_mm"].as_f64().unwrap() - 2.).abs() < 1e-6, "{r}");
+        }
+        assert!(s.execute("scan.compare_cad", &json!({"body":"Scan","reference":"Scan"})).is_err());
+        assert!(s.execute("scan.compare_cad", &json!({"body":"Scan","reference":"CAD","samples":4097})).is_err());
+        assert_eq!(before, s.doc.to_json());
     }
 }

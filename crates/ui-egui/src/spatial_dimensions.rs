@@ -5,9 +5,60 @@ use crate::{
 };
 use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::{Sel, geom::prelude::*};
+use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::manipulation_geometry as mg;
 use solidcraft_ui_text::tr;
+
+/// View adapter for the authoritative spatial constraint schema. The model keeps native kinds.
+pub(crate) fn relation_value(mut value: Value) -> Value {
+    if value.get("kind").is_some() {
+        return value;
+    }
+    let native = value["type"].as_str().unwrap_or("").to_owned();
+    let kind = if native == "axis_distance" {
+        match value["axis"].as_str().unwrap_or("") {
+            "x" | "X" => "delta_x",
+            "y" | "Y" => "delta_y",
+            _ => "delta_z",
+        }
+    } else if native == "curve_tangent" {
+        "tangent"
+    } else {
+        native.as_str()
+    };
+    let wire_point = |name: &str, index: usize| json!({"wire":name,"index":index});
+    let a = if let Some(wire) = value["a"].as_str() {
+        wire_point(wire, 0)
+    } else if native == "curve_tangent" {
+        value["a"][value["a_end"].as_u64().unwrap_or(0) as usize].clone()
+    } else if native == "tangent" {
+        wire_point(value["line"].as_str().unwrap_or(""), value["line_end"].as_u64().unwrap_or(0) as usize)
+    } else if value.get("a").is_some() {
+        value["a"].clone()
+    } else if value.get("p").is_some() {
+        value["p"].clone()
+    } else {
+        wire_point(value["arc"].as_str().or_else(|| value["line"].as_str()).unwrap_or(""), 0)
+    };
+    let b = if let Some(wire) = value["b"].as_str() {
+        wire_point(wire, 1)
+    } else if native == "curve_tangent" {
+        value["b"][value["b_end"].as_u64().unwrap_or(0) as usize].clone()
+    } else if value.get("b").is_some() {
+        value["b"].clone()
+    } else if native == "tangent" {
+        wire_point(value["arc"].as_str().unwrap_or(""), value["arc_end"].as_u64().unwrap_or(0) as usize)
+    } else if let Some(wire) = value["arc"].as_str() {
+        wire_point(wire, 1)
+    } else {
+        a.clone()
+    };
+    value["kind"] = json!(kind);
+    value["a"] = a;
+    value["b"] = b;
+    value
+}
 
 const KINDS: &[(&str, &str)] = &[
     ("distance", "ui.dim3.length"),
@@ -86,10 +137,10 @@ fn measure(app: &SolveApp, state: &mut State) {
     let value = match kind {
         "radius" => wire(&state.a).and_then(|w| w.arc.map(|a| a.radius)),
         "angle" => wire(&state.a).zip(wire(&state.b)).and_then(|(a, b)| {
-            let u = *a.fit.last()? - *a.fit.first()?;
-            let v = *b.fit.last()? - *b.fit.first()?;
-            let den = u.len() * v.len();
-            (den > 1e-12).then(|| (u.dot(v) / den).clamp(-1., 1.).acos().to_degrees())
+            mg::curve_angle(
+                [[a.fit.first()?.x, a.fit.first()?.y, a.fit.first()?.z], [a.fit.last()?.x, a.fit.last()?.y, a.fit.last()?.z]],
+                [[b.fit.first()?.x, b.fit.first()?.y, b.fit.first()?.z], [b.fit.last()?.x, b.fit.last()?.y, b.fit.last()?.z]],
+            )
         }),
         "fix" => None,
         _ => operands(app, state).map(|(a, b)| match kind {
@@ -135,7 +186,7 @@ pub(crate) fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> bool {
     true
 }
 fn button(ui: &mut egui::Ui, id: &str, label: &str) -> bool {
-    let r = ui.button(tr(label));
+    let r = crate::ui_kit::button(ui, tr(label), crate::ui_kit::Button::Normal);
     solidcraft_ui_registry::publish_handle(id, r.rect.center());
     r.clicked()
 }
@@ -145,7 +196,7 @@ pub(crate) fn edit(app: &mut SolveApp, id: &str) {
     let Some(mut state) = app.spatial_dimensions.take() else { return };
     let world = app.session.model.state();
     if let Some(c) = world.sketch(state.sketch).and_then(|s| s.sketch.wire_constraints.iter().find(|c| c.id == id)) {
-        let v = serde_json::to_value(c).unwrap_or(Value::Null);
+        let v = relation_value(serde_json::to_value(c).unwrap_or(Value::Null));
         load_edit(&mut state, &v);
     }
     app.spatial_dimensions = Some(state);
@@ -179,7 +230,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let world = app.session.model.state();
     let relations: Vec<Value> = world
         .sketch(state.sketch)
-        .map(|s| s.sketch.wire_constraints.iter().filter_map(|c| serde_json::to_value(c).ok()).collect())
+        .map(|s| s.sketch.wire_constraints.iter().filter_map(|c| serde_json::to_value(c).ok()).map(relation_value).collect())
         .unwrap_or_default();
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("spatial_dimensions"), "dimension", tr("ui.dim3.title"))
         .fields()
@@ -214,7 +265,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
             if state.kind != 6 {
                 ui_kit::row(ui, tr(if state.kind == 5 { "ui.dim3.degrees" } else { "ui.dim3.mm" }), |ui| {
-                    let r = ui.text_edit_singleline(&mut state.value);
+                    let r = crate::ui_kit::text_field_reserving(ui, &mut state.value, "", 0.).1;
                     solidcraft_ui_registry::publish_handle("dim3:value", r.rect.center());
                     if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         apply = true;
@@ -317,7 +368,7 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
     let tk = solidcraft_theme::Tokens::view();
     for (i, c) in ss.sketch.wire_constraints.iter().enumerate() {
-        let v = serde_json::to_value(c).unwrap_or(Value::Null);
+        let v = relation_value(serde_json::to_value(c).unwrap_or(Value::Null));
         let Some(value) = v["value"].as_f64() else { continue };
         let point = |p: &Value| {
             ss.sketch
@@ -328,16 +379,18 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                 .copied()
         };
         let Some((mut a, b)) = point(&v["a"]).zip(point(&v["b"])) else { continue };
-        if v["kind"] == "radius" {
-            if let Some(center) = ss.sketch.wires.iter().find(|w| w.id == c.a.wire).and_then(|w| w.arc.map(|arc| arc.center)) {
-                a = center;
-            }
+        if v["kind"] == "radius"
+            && let Some(center) =
+                ss.sketch.wires.iter().find(|w| Some(w.id.as_str()) == v["a"]["wire"].as_str()).and_then(|w| w.arc.map(|arc| arc.center))
+        {
+            a = center;
         }
         let Some((a, b)) = proj.to_screen(a).zip(proj.to_screen(b)) else { continue };
         let kind = v["kind"].as_str().unwrap_or("");
         let offset = egui::vec2(18., -24. - (i % 4) as f32 * 20.);
-        if a.distance(b) > 24. {
-            let along = (b - a).normalized() * 10.;
+        if mg::screen_distance([f64::from(a.x), f64::from(a.y)], [f64::from(b.x), f64::from(b.y)]) > 24. {
+            let direction = mg::screen_direction([f64::from(a.x), f64::from(a.y)], [f64::from(b.x), f64::from(b.y)]);
+            let along = egui::vec2(direction[0] as f32, direction[1] as f32) * 10.;
             painter.arrow(a + offset + along, -along, Stroke::new(1., tk.accent));
             painter.arrow(b + offset - along, along, Stroke::new(1., tk.accent));
         }

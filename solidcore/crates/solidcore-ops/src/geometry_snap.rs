@@ -1,5 +1,5 @@
 //! Read-only exact Move handle samples, rigid axis orientation and line intersections.
-use crate::session::{Answer, with_body};
+use crate::session::{with_body, Answer};
 use crate::{Body, Error, Order, Result};
 use solidcore::query::geometry_snap as core;
 pub use solidcore::query::geometry_snap::Sample;
@@ -58,7 +58,7 @@ impl Body {
         })?
     }
 }
-fn error(e: solidcore::SolidError) -> Error {
+fn error(e: &solidcore::SolidError) -> Error {
     match e {
         solidcore::SolidError::InvalidInput { reason, .. } => Error::Unsupported(reason),
         _ => Error::Argument,
@@ -69,14 +69,14 @@ fn error(e: solidcore::SolidError) -> Error {
 /// # Errors
 /// Invalid coordinates or tolerance, degenerate, parallel or skew lines.
 pub fn line_intersection(a: [[f64; 3]; 2], b: [[f64; 3]; 2], tolerance: f64) -> Result<Sample> {
-    core::line_intersection(a, b, tolerance).map_err(error)
+    core::line_intersection(a, b, tolerance).map_err(|e| error(&e))
 }
 /// Unit normal of the exact frame's defining X and Y axes.
 ///
 /// # Errors
 /// Invalid or collinear axes.
 pub fn frame_normal(x: [f64; 3], y: [f64; 3]) -> Result<[f64; 3]> {
-    core::frame_normal(x, y).map_err(error)
+    core::frame_normal(x, y).map_err(|e| error(&e))
 }
 /// Rotate a rigid frame to align one axis, preserving its origin and deterministic roll.
 ///
@@ -88,5 +88,5 @@ pub fn align_axis(
     direction: [f64; 3],
     flip: bool,
 ) -> Result<[[f64; 4]; 4]> {
-    core::align_axis(frame, axis, direction, flip).map_err(error)
+    core::align_axis(frame, axis, direction, flip).map_err(|e| error(&e))
 }

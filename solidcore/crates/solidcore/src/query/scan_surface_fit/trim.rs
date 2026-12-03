@@ -9,7 +9,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p2::ArenaNotifyState;
 use crate::topology::brep::p3::new_brep;
-use crate::topology::brep::p7::{FaceCurvesInput, make_face_with_curves};
+use crate::topology::brep::p7::{make_face_with_curves, FaceCurvesInput};
 use crate::{Brep, EntityRef, Kernel, Result, Vec3};
 
 fn area(ring: &[[f64; 2]]) -> f64 {
@@ -179,7 +179,7 @@ pub fn ordered_uv_loops(mut loops: Vec<Vec<[f64; 2]>>) -> Result<Vec<Vec<[f64; 2
     }
     Ok(loops)
 }
-/// Curves supplied by the caller must follow ordered_uv_loops exactly. Native UV curves
+/// Curves supplied by the caller must follow `ordered_uv_loops` exactly. Native UV curves
 /// are retained on every edge; a freeform caller supplies exact restriction curves.
 /// Construct one native open face from ordered UV loops and optional exact boundary curves.
 pub fn trimmed_sheet(

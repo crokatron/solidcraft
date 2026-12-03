@@ -1,6 +1,7 @@
 //! Local spatial mobility from the complete constraint Jacobian, including rigid motion.
-use super::{WireConstraint, residual};
+use super::residual;
 use crate::Sketch;
+use crate::WireConstraint;
 use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]
@@ -37,7 +38,7 @@ impl Sketch {
             return answer;
         }
         let relations: Vec<&WireConstraint> = self.wire_constraints.iter().collect();
-        let Some(r) = residual(&self.wires, &relations) else {
+        let Some(r) = residual(self, &self.wires, &relations) else {
             answer.reason = Some("Degenerate spatial geometry".into());
             return answer;
         };
@@ -62,9 +63,9 @@ impl Sketch {
                     }
                 };
                 assign(&mut wires, x + h);
-                let plus = residual(&wires, &relations);
+                let plus = residual(self, &wires, &relations);
                 assign(&mut wires, x - h);
-                let minus = residual(&wires, &relations);
+                let minus = residual(self, &wires, &relations);
                 assign(&mut wires, x);
                 let (Some(plus), Some(minus)) = (plus, minus) else {
                     answer.reason = Some("Spatial Jacobian is undefined at this geometry".into());
@@ -115,7 +116,7 @@ impl Sketch {
             }
         }
         answer.rank = basis.len();
-        if n > basis.len() && r.len() > basis.len() && second_order_obstruction(&self.wires, &points, &relations, &r, &jacobian, &basis) {
+        if n > basis.len() && r.len() > basis.len() && second_order_obstruction(self, &self.wires, &points, &relations, &r, &jacobian, &basis) {
             answer.status = "singular".into();
             answer.reason = Some("Singular spatial configuration: linearized freedom does not establish a finite movement. Adjust the geometry or dimensions before relying on movement indicators.".into());
             return answer;
@@ -134,13 +135,13 @@ impl Sketch {
             }
             let free_axes = std::array::from_fn(|a| block[a][a] > 1e-7);
             let mut directions: Vec<[f64; 3]> = Vec::new();
-            for col in 0..3 {
-                let mut q = [block[0][col], block[1][col], block[2][col]];
+            for ((x, y), z) in block[0].iter().zip(&block[1]).zip(&block[2]) {
+                let mut q = [*x, *y, *z];
                 for _ in 0..2 {
                     for b in &directions {
                         let d = dot(&q, b);
-                        for i in 0..3 {
-                            q[i] -= d * b[i];
+                        for (value, direction) in q.iter_mut().zip(b) {
+                            *value -= d * direction;
                         }
                     }
                 }
@@ -167,6 +168,7 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 /// higher-order truncation. This bounded check refuses a misleading freedom count;
 /// it does not claim to classify every possible higher-order singularity.
 fn second_order_obstruction(
+    sketch: &Sketch,
     wires: &[crate::Wire],
     points: &[(usize, usize)],
     relations: &[&WireConstraint],
@@ -239,7 +241,7 @@ fn second_order_obstruction(
                 p.y = original.y + sign * h * v[3 * pi + 1];
                 p.z = original.z + sign * h * v[3 * pi + 2];
             }
-            values.push(residual(&shifted, relations)?);
+            values.push(residual(sketch, &shifted, relations)?);
         }
         let mut k: Vec<_> = (0..m).map(|i| ((values[0][i] + values[1][i]) * 0.5 - residual_at[i]) * scales[i]).collect();
         for _ in 0..2 {

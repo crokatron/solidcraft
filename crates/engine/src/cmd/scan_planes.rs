@@ -9,9 +9,9 @@ use crate::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec3};
 use solidcraft_doc::{FeatureKind, Mat, PlaneRef, apply_point};
-use solidcraft_geom::{PlaneGeom, Vec3Geom};
+use solidcraft_geom::PlaneGeom;
+use solidcraft_kernel::api::record::{Plane, Vec3};
 use solidcraft_sketch::{CurveKind, Sketch};
 
 #[derive(Default, Deserialize, JsonSchema, Clone, Copy)]
@@ -29,31 +29,12 @@ impl Principal {
             Self::YZ => 0,
         }
     }
-    fn plane(self, offset: f64) -> Plane {
-        let (axis, x, y) = match self {
-            Self::XY => (Vec3::Z, Vec3::X, Vec3::Y),
-            Self::XZ => (Vec3::Y, Vec3::X, Vec3::Z),
-            Self::YZ => (Vec3::X, Vec3::Y, Vec3::Z),
-        };
-        Plane { origin: axis * offset, x, y }
-    }
 }
 /// An oriented world plane and its signed positive half-space.
 fn cutting_plane(principal: Principal, direction: Option<[f64; 3]>, offset: f64, id: &str) -> Result<(Plane, Vec3)> {
-    if !offset.is_finite() {
-        return Err(bad(id, "enter a finite plane offset"));
-    }
-    let Some([x, y, z]) = direction else {
-        return Ok((principal.plane(offset), [Vec3::X, Vec3::Y, Vec3::Z][principal.index()]));
-    };
-    let raw = Vec3::new(x, y, z);
-    let n = raw
-        .normalized()
-        .filter(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite() && v.len2() > 0.99)
-        .ok_or_else(|| bad(id, "enter a finite nonzero plane normal"))?;
-    let tangent = if n.x.abs() < 0.8 { Vec3::X } else { Vec3::Y };
-    let x = (tangent - n * n.dot(tangent)).normalized().ok_or_else(|| bad(id, "invalid plane basis"))?;
-    Ok((Plane { origin: n * offset, x, y: n.cross(x) }, n))
+    let plane = solidcraft_kernel::scan_edit_geometry::cutting_plane(principal.index(), direction, offset).map_err(|e| bad(id, e))?;
+    let point = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    Ok((Plane { origin: point(plane.origin), x: point(plane.x), y: point(plane.y) }, point(plane.normal)))
 }
 fn equation(frame: &Mat, normal: Vec3, offset: f64) -> [f64; 4] {
     let mut coeffs = frame.map(|v| v[0] * normal.x + v[1] * normal.y + v[2] * normal.z);
@@ -99,7 +80,7 @@ struct SectionResult {
     curves: usize,
 }
 pub(super) static COMMANDS:&[CommandSpec]=&[
-    CommandSpec::new("mesh.auto_sections","Auto Sections",crate::checked!("mesh.auto_sections",automatic::run)).icon("sketch").contract(&TypedContract::<automatic::Args>::new()).output(output_schema_for::<automatic::Output>).params("Create named, editable section profiles across an imported scan. Auto fits the scan direction and suggests transverse stations. Override axis, station count, offsets or maximum simplification error in mm."),
+    CommandSpec::new("mesh.auto_sections","Auto Sections",crate::checked!("mesh.auto_sections",automatic::run)).icon("sketch").contract(&TypedContract::<automatic::Args>::new()).output(output_schema_for::<automatic::Output>).params("Create named, editable section profiles across an imported scan. Auto fits the scan direction and suggests transverse stations. Override axis, station count, offsets or maximum fitting error in mm. Recognises full circular contours conservatively, otherwise corner-preserving lines; reports maximum/RMS measured fit error and actual curve families. Open gaps remain open unless close_open is requested."),
     CommandSpec::new("mesh.trim_plane","Trim Mesh",crate::checked!("mesh.trim_plane",trim)).icon("split_body").contract(&TypedContract::<Trim>::new()).output(output_schema_for::<mesh_edit::EditResult>).params("Clip the mesh at a world XY, XZ or YZ plane, or supply a world normal. For a custom direction offset is distance along the unit normal in mm. For a principal plane offset is the signed Z, Y or X coordinate in mm. keep is positive or negative. Crossing facets are split and the cut remains open."),
     CommandSpec::new("mesh.section","Mesh Section",crate::checked!("mesh.section",section)).icon("sketch").contract(&TypedContract::<Section>::new()).output(output_schema_for::<SectionResult>).params("Create an editable sketch of the mesh intersection with a world XY, XZ or YZ plane, or supply a world normal. For a custom direction offset is distance along the unit normal in mm. For a principal plane offset is the signed Z, Y or X coordinate in mm."),
 ];
@@ -223,5 +204,59 @@ mod tests {
         let state = s.model.state();
         let profiles = &state.sketch(p["feature"].as_u64().unwrap()).unwrap().profiles;
         assert!(profiles.iter().all(|p| (p.area - 8.).abs() < 1e-8));
+    }
+    #[test]
+    fn automatic_sections_recognize_circles_and_keep_concentric_hole() {
+        let n = 128usize;
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
+        for radius in [10., 6.] {
+            let base = (positions.len() / 3) as u32;
+            for x in [0., 10.] {
+                for i in 0..n {
+                    let a = i as f64 / n as f64 * std::f64::consts::TAU;
+                    positions.extend([x, radius * a.cos(), radius * a.sin()]);
+                }
+            }
+            for i in 0..n {
+                let a = base + i as u32;
+                let b = base + ((i + 1) % n) as u32;
+                triangles.extend([a, b, b + n as u32, a, b + n as u32, a + n as u32]);
+            }
+        }
+        let mut doc = Document::default();
+        doc.add_feature(
+            FeatureKind::MeshImport {
+                file: "public-safe-tube.obj".into(),
+                meshes: vec![MeshData {
+                    name: "Tube".into(),
+                    positions: positions.into(),
+                    triangles: triangles.into(),
+                    color: None,
+                    appearance: None,
+                    corner_normals: Default::default(),
+                }],
+            },
+            None,
+        )
+        .unwrap();
+        doc.features[0].body_names = vec!["Tube".into()];
+        let mut session = Session::new(doc);
+        let before = session.doc.to_json();
+        let result = session.execute("mesh.auto_sections", &json!({"body":"Tube","axis":"x","offsets":[5.],"tolerance":0.01})).unwrap();
+        let profile = &result["profiles"][0];
+        assert_eq!(profile["curve_families"], json!(["circle"]));
+        assert_eq!(profile["curves"], 2);
+        assert!(profile["closed_profiles"].as_u64().unwrap() >= 1);
+        assert!(profile["max_fit_error_mm"].as_f64().unwrap() <= 0.01);
+        let state = session.model.state();
+        let evaluated = state.sketch(profile["feature"].as_u64().unwrap()).unwrap();
+        assert!(evaluated.profiles.iter().any(|p| p.region.holes.len() == 1), "concentric hole must remain selectable");
+        let sketch = session.doc.sketch(profile["feature"].as_u64().unwrap()).unwrap();
+        assert!(sketch.curves.iter().all(|curve| matches!(curve.kind, solidcraft_sketch::CurveKind::Circle { .. })));
+        let reopened = Document::from_json(&session.doc.to_json()).unwrap();
+        assert_eq!(reopened.to_json(), session.doc.to_json());
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(before, session.doc.to_json());
     }
 }

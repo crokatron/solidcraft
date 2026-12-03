@@ -11,7 +11,7 @@ use crate::SolveApp;
 use solidcraft_theme::Tokens;
 use solidcraft_ui_text::{format, tr};
 
-/// Messages kept (the oldest go first).
+/// Ordinary or dismissed history entries kept (oldest go first). Active file notices are protected.
 pub const KEEP: usize = 200;
 /// The longest message kept, in characters (a longer one is cut, saying so).
 const MAX_CHARS: usize = 4000;
@@ -41,19 +41,60 @@ pub struct Messages {
 impl Messages {
     /// Keep a message: the same one again in a row counts up instead.
     pub fn push(&mut self, text: &str, error: bool, at: f64) {
-        if let Some(last) = self.list.back_mut()
-            && last.text == text
-            && last.error == error
-        {
-            last.count = last.count.saturating_add(1);
-            last.at = at;
-            return;
+        self.insert(text, error, at, None);
+    }
+
+    fn insert(&mut self, text: &str, error: bool, at: f64, folder: Option<String>) {
+        // The explicit file-operation path is supplied before trimming; ordinary
+        // diagnostic text never acquires a folder or joins a file event.
+        if error {
+            log::warn!("{text}");
+        } else {
+            log::info!("{text}");
         }
         let text =
             if text.chars().count() > MAX_CHARS { format!("{}…", text.chars().take(MAX_CHARS).collect::<String>()) } else { text.to_string() };
-        self.list.push_back(Message { text, error, at, count: 1, folder: None, dismissed: false });
-        while self.list.len() > KEEP {
-            self.list.pop_front();
+        if folder.is_some()
+            && let Some(index) = self.list.iter().position(|m| !m.dismissed && m.folder == folder && m.text == text && m.error == error)
+            && let Some(mut message) = self.list.remove(index)
+        {
+            message.count = message.count.saturating_add(1);
+            message.at = at;
+            // A repeated export is the newest event, even if statuses or other
+            // exports occurred between the two. Keep just one active notice.
+            self.list.push_back(message);
+            self.trim_history();
+            return;
+        }
+        if let Some(last) = self.list.back_mut()
+            && last.text == text
+            && last.error == error
+            && last.folder == folder
+        {
+            last.count = last.count.saturating_add(1);
+            last.at = at;
+            if folder.is_some() {
+                last.dismissed = false;
+            }
+        } else {
+            self.list.push_back(Message { text, error, at, count: 1, folder, dismissed: false });
+        }
+        self.trim_history();
+    }
+
+    fn trim_history(&mut self) {
+        // Active file notices stay until explicit dismissal. Only ordinary and
+        // dismissed entries consume the bounded history budget.
+        let mut excess = self.list.iter().filter(|m| m.folder.is_none() || m.dismissed).count().saturating_sub(KEEP);
+        if excess > 0 {
+            self.list.retain(|m| {
+                if excess > 0 && (m.folder.is_none() || m.dismissed) {
+                    excess -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
         }
     }
 
@@ -67,11 +108,8 @@ impl Messages {
     }
 
     pub fn file(&mut self, text: &str, path: &str, at: f64) {
-        self.push(text, false, at);
-        if let Some(message) = self.list.back_mut() {
-            message.folder = std::path::Path::new(path).parent().map(|p| p.to_string_lossy().into_owned()).filter(|p| !p.is_empty());
-            message.dismissed = false;
-        }
+        let folder = std::path::Path::new(path).parent().map(|p| p.to_string_lossy().into_owned()).filter(|p| !p.is_empty());
+        self.insert(text, false, at, folder);
     }
 
     pub fn pending(&self) -> Option<&Message> {
@@ -84,12 +122,14 @@ impl Messages {
                 message.dismissed = true;
             }
         }
+        self.trim_history();
     }
 
     pub fn dismiss_all(&mut self) {
         for message in &mut self.list {
             message.dismissed = true;
         }
+        self.trim_history();
     }
 
     /// The messages as text, oldest first, one per line: how long ago, `error:` for errors, the
@@ -142,22 +182,22 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let t = Tokens::get();
     let now = crate::now_ms();
-    let (closed, _) = crate::ui_kit::Window::new(egui::Id::unique("sc_messages"), "list", tr("notifications.title"))
+    let (closed, _) = crate::ui_kit::Window::new(egui::Id::unique("sc_messages"), "list", tr!("notifications.title"))
         .fields()
         .actions("", "", None)
         .show(ctx, true, |ui| {
             ui.horizontal(|ui| {
-                let copy = crate::ui_kit::button(ui, tr("messages.copy_all"), crate::ui_kit::Button::Enabled(app.messages.iter().len() > 0));
+                let copy = crate::ui_kit::button(ui, tr!("messages.copy_all"), crate::ui_kit::Button::Enabled(app.messages.iter().len() > 0));
                 crate::scenario::publish_handle("messages:copy", copy.rect.center());
                 if copy.clicked() {
                     ctx.copy_text(app.messages.as_text(now));
                 }
-                let clear = crate::ui_kit::button(ui, tr("messages.clear"), crate::ui_kit::Button::Enabled(app.messages.iter().len() > 0));
+                let clear = crate::ui_kit::button(ui, tr!("messages.clear"), crate::ui_kit::Button::Enabled(app.messages.iter().len() > 0));
                 crate::scenario::publish_handle("messages:clear", clear.rect.center());
                 if clear.clicked() {
                     app.messages.clear();
                 }
-                let dismiss = ui.button(tr("notifications.dismiss_all"));
+                let dismiss = crate::ui_kit::button(ui, tr("notifications.dismiss_all"), crate::ui_kit::Button::Normal);
                 crate::scenario::publish_handle("notifications:dismiss-all", dismiss.rect.center());
                 if dismiss.clicked() {
                     app.messages.dismiss_all();
@@ -166,7 +206,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             });
             ui.separator();
             if app.messages.iter().len() == 0 {
-                ui.label(RichText::new(tr("messages.none")).color(t.text_dim));
+                ui.label(RichText::new(tr!("messages.none")).color(t.text_dim));
                 return;
             }
             egui::ScrollArea::vertical().max_height(solidcraft_theme::Tokens::get().form_card_width).auto_shrink([false, true]).show(ui, |ui| {
@@ -179,12 +219,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     });
                     if let Some(folder) = &m.folder {
                         ui.horizontal(|ui| {
-                            let copy = ui.button(tr("notifications.copy_folder"));
+                            let copy = crate::ui_kit::button(ui, tr("notifications.copy_folder"), crate::ui_kit::Button::Normal);
                             crate::scenario::publish_handle(&format!("notifications:copy-folder:{index}"), copy.rect.center());
                             if copy.clicked() {
                                 ctx.copy_text(folder.clone());
                             }
-                            if !m.dismissed && ui.button(tr("notifications.dismiss")).clicked() {
+                            if !m.dismissed && crate::ui_kit::button(ui, tr("notifications.dismiss"), crate::ui_kit::Button::Normal).clicked() {
                                 app.messages.dismiss(m.at);
                             }
                         });
@@ -225,6 +265,9 @@ mod tests {
         let mut m = Messages::default();
         m.push(&"x".repeat(10_000), true, 0.0);
         assert_eq!(m.iter().next().map(|x| x.text.chars().count()), Some(4001));
+        m.push(&"x".repeat(10_000), true, 1.0);
+        assert_eq!(m.iter().len(), 1, "repeated long ordinary text still coalesces after display normalization");
+        assert_eq!(m.iter().next().unwrap().count, 2);
     }
 
     #[test]
@@ -242,12 +285,86 @@ mod tests {
     }
 
     #[test]
+    fn undismissed_file_notices_survive_history_eviction_and_new_exports() {
+        let mut m = Messages::default();
+        m.file("Exported first", "C:/Projects/First/first.step", 1.0);
+        for i in 0..KEEP + 25 {
+            m.push(&format!("status {i}"), false, 10.0 + i as f64);
+        }
+        assert_eq!(m.iter().filter(|m| m.folder.is_none() || m.dismissed).count(), KEEP);
+        assert_eq!(m.pending().map(|m| m.text.as_str()), Some("Exported first"));
+        assert_eq!(m.pending().and_then(|m| m.folder.as_deref()), Some("C:/Projects/First"));
+        m.file("Exported second", "C:/Projects/Second/second.x_t", 1000.0);
+        assert_eq!(m.iter().len(), KEEP + 2);
+        assert_eq!(m.pending().map(|m| m.text.as_str()), Some("Exported second"));
+        m.dismiss(1000.0);
+        assert_eq!(m.pending().map(|m| m.text.as_str()), Some("Exported first"));
+        assert_eq!(m.iter().filter(|m| m.folder.is_none() || m.dismissed).count(), KEEP);
+        m.dismiss(1.0);
+        assert!(m.pending().is_none());
+        assert_eq!(m.iter().len(), KEEP, "dismissed exports rejoin the bounded history");
+        m.clear();
+        assert_eq!(m.iter().len(), 0);
+    }
+
+    #[test]
+    fn repeated_active_exports_coalesce_across_statuses_and_other_file_events() {
+        let mut m = Messages::default();
+        m.file("Exported model", "C:/Projects/Model/part.step", 1.0);
+        m.push("Exported model", false, 2.0);
+        assert_eq!(m.iter().len(), 2, "ordinary text cannot absorb an explicit file event");
+        assert!(m.iter().next_back().unwrap().folder.is_none());
+        assert_eq!(m.pending().unwrap().count, 1);
+        m.file("Exported other", "C:/Projects/Other/other.x_t", 3.0);
+        m.file("Exported model", "C:/Projects/Model/part.step", 4.0);
+        assert_eq!(m.iter().len(), 3, "interleaved repeats retain one active notice for that file event");
+        assert_eq!(m.iter().next_back().map(|m| m.text.as_str()), Some("Exported model"));
+        assert_eq!((m.pending().unwrap().at, m.pending().unwrap().count), (4.0, 2));
+        assert_eq!(m.pending().and_then(|m| m.folder.as_deref()), Some("C:/Projects/Model"));
+        m.push("Exported model", false, 5.0);
+        assert_eq!(m.iter().len(), 4);
+        assert_eq!((m.pending().unwrap().at, m.pending().unwrap().count), (4.0, 2));
+        m.file("Exported model", "C:/Projects/Model/part.step", 6.0);
+        assert_eq!(m.iter().len(), 4);
+        assert_eq!((m.pending().unwrap().at, m.pending().unwrap().count), (6.0, 3));
+        m.dismiss(6.0);
+        assert_eq!(m.pending().map(|m| m.text.as_str()), Some("Exported other"));
+        m.dismiss_all();
+        assert!(m.pending().is_none());
+        assert_eq!(m.iter().len(), 4, "dismissing a short history keeps its entries");
+    }
+
+    #[test]
+    fn more_than_keep_distinct_active_exports_require_explicit_dismissal() {
+        let mut m = Messages::default();
+        for i in 0..KEEP + 10 {
+            m.file(&format!("Exported part {i}"), &format!("C:/Projects/Part{i}/part.step"), i as f64);
+        }
+        assert_eq!(m.iter().len(), KEEP + 10);
+        assert_eq!(m.iter().next().map(|m| m.text.as_str()), Some("Exported part 0"));
+        for i in 0..KEEP + 5 {
+            m.push(&format!("later status {i}"), false, 1000.0 + i as f64);
+        }
+        assert_eq!(m.iter().filter(|m| m.folder.is_some() && !m.dismissed).count(), KEEP + 10);
+        assert_eq!(m.iter().filter(|m| m.folder.is_none() || m.dismissed).count(), KEEP);
+        // A new explicit event must receive its folder before history trimming.
+        m.file("Exported newest", "C:/Projects/Newest/last.step", 2000.0);
+        assert_eq!(m.pending().and_then(|m| m.folder.as_deref()), Some("C:/Projects/Newest"));
+        assert_eq!(m.iter().filter(|m| m.folder.is_some() && !m.dismissed).count(), KEEP + 11);
+        m.dismiss_all();
+        assert!(m.pending().is_none());
+        assert_eq!(m.iter().len(), KEEP);
+        m.clear();
+        assert_eq!(m.iter().len(), 0);
+    }
+
+    #[test]
     fn file_notification_stays_after_timeout_and_opens_center() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.messages.file("Exported test", "C:/Projects/My Door/test.step", crate::now_ms() - 60_000.0);
         h.frames(3);
-        assert!(crate::scenario::handle_at("notifications:copy-folder").is_some());
+        assert!(h.app.messages.pending().is_some(), "file notification remains pending after its timeout");
         h.step(&serde_json::json!({"click":{"handle":"status:chip"}})).unwrap();
         assert!(h.app.messages.open);
         assert!(crate::scenario::handle_at("notifications:copy-folder:0").is_some());

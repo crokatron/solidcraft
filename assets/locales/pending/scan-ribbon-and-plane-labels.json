@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.scan.ribbon.auto_regions": "Auto Regions",
+    "ui.scan.ribbon.saved_regions": "Saved Regions",
+    "ui.scan.ribbon.deviation": "CAD Deviation",
+    "ui.mesh.reset_plane_orientation": "Reset plane orientation"
+  },
+  "ar": {
+    "ui.scan.ribbon.auto_regions": "مناطق تلقائية",
+    "ui.scan.ribbon.saved_regions": "مناطق محفوظة",
+    "ui.scan.ribbon.deviation": "الانحراف عن CAD",
+    "ui.mesh.reset_plane_orientation": "إعادة تعيين اتجاه المستوى"
+  },
+  "de": {
+    "ui.scan.ribbon.auto_regions": "Auto-Regionen",
+    "ui.scan.ribbon.saved_regions": "Gespeicherte Bereiche",
+    "ui.scan.ribbon.deviation": "CAD-Abweichung",
+    "ui.mesh.reset_plane_orientation": "Ebenenausrichtung zurücksetzen"
+  },
+  "he": {
+    "ui.scan.ribbon.auto_regions": "אזורים אוטומטיים",
+    "ui.scan.ribbon.saved_regions": "אזורים שמורים",
+    "ui.scan.ribbon.deviation": "סטייה מ-CAD",
+    "ui.mesh.reset_plane_orientation": "איפוס כיוון המישור"
+  },
+  "ja": {
+    "ui.scan.ribbon.auto_regions": "自動領域",
+    "ui.scan.ribbon.saved_regions": "保存済み領域",
+    "ui.scan.ribbon.deviation": "CAD偏差",
+    "ui.mesh.reset_plane_orientation": "平面の向きをリセット"
+  },
+  "ko": {
+    "ui.scan.ribbon.auto_regions": "자동 영역",
+    "ui.scan.ribbon.saved_regions": "저장된 영역",
+    "ui.scan.ribbon.deviation": "CAD 편차",
+    "ui.mesh.reset_plane_orientation": "평면 방향 초기화"
+  },
+  "vi": {
+    "ui.scan.ribbon.auto_regions": "Vùng tự động",
+    "ui.scan.ribbon.saved_regions": "Vùng đã lưu",
+    "ui.scan.ribbon.deviation": "Sai lệch CAD",
+    "ui.mesh.reset_plane_orientation": "Đặt lại hướng mặt phẳng"
+  },
+  "zh": {
+    "ui.scan.ribbon.auto_regions": "自动区域",
+    "ui.scan.ribbon.saved_regions": "已保存区域",
+    "ui.scan.ribbon.deviation": "CAD偏差",
+    "ui.mesh.reset_plane_orientation": "重置平面方向"
+  }
+}

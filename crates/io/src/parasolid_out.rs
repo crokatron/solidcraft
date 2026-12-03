@@ -3,8 +3,8 @@
 //! Record layout: UGS Parasolid XT Format Reference (October 2006), schema 13006.
 //! Exact geometry carriers and shared topology; no tessellation is substituted.
 use crate::{IoError, Result};
-use solidcore_record::brep::{Curve, Loop, Shell, Surface};
 use solidcraft_doc::ModelBody;
+use solidcraft_kernel::api::record::brep::{Curve, Loop, Shell, Surface};
 #[path = "parasolid_out/assembly.rs"]
 pub(super) mod assembly;
 #[path = "parasolid_out/geometry.rs"]
@@ -87,7 +87,7 @@ struct Fin {
     start: usize,
     end: usize,
     forward: bool,
-    pcurve: solidcore_record::brep::Curve2,
+    pcurve: solidcraft_kernel::api::record::brep::Curve2,
 }
 
 pub(crate) fn export(bodies: &[&ModelBody]) -> Result<Vec<u8>> {
@@ -430,10 +430,11 @@ fn emit_body_instance(w: &mut Writer, model: &ModelBody, body_id: usize, ref_ins
         } else {
             geometry::curve(w, carrier, body_id, curve)?;
         }
-        if let Curve::Ellipse { radii, .. } = curve {
-            if radii[1] > radii[0] {
+        match curve {
+            Curve::Ellipse { radii, .. } if radii[1] > radii[0] => {
                 interval = interval.map(|t| t - std::f64::consts::FRAC_PI_2);
             }
+            _ => {}
         }
         w.node(
             133,
@@ -585,8 +586,8 @@ fn curve_ends(curve: &Curve, interval: [f64; 2]) -> Result<[[f64; 3]; 2]> {
     let point = |t| eval.point(t).map(|p| [p.x, p.y, p.z]).ok_or_else(|| unsupported("curve endpoint cannot be evaluated"));
     Ok([point(interval[0])?, point(interval[1])?])
 }
-fn surface_trim_ends(surface: &Surface, pcurve: &solidcore_record::brep::Curve2, interval: [f64; 2]) -> Result<[[f64; 3]; 2]> {
-    use solidcore_record::brep::Curve2;
+fn surface_trim_ends(surface: &Surface, pcurve: &solidcraft_kernel::api::record::brep::Curve2, interval: [f64; 2]) -> Result<[[f64; 3]; 2]> {
+    use solidcraft_kernel::api::record::brep::Curve2;
     let uv_curve = match pcurve {
         Curve2::Spline { knots, points } => Curve::Spline { knots: knots.clone(), points: points.iter().map(|p| [p[0], p[1], 0.]).collect() },
         Curve2::RationalSpline { knots, homogeneous } => {

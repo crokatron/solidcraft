@@ -43,8 +43,9 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let inverse = mat_inverse(&s.active_component_frame()).ok_or_else(|| bad(CMD, "Active component placement is singular."))?;
     let point = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
-    let plane = solidcore_record::Plane::from_normal(apply_point(&inverse, point(fitted.origin)), apply_vector(&inverse, point(fitted.normal)))
-        .ok_or_else(|| bad(CMD, "Cannot construct the mirror plane."))?;
+    let plane =
+        solidcraft_kernel::api::record::Plane::from_normal(apply_point(&inverse, point(fitted.origin)), apply_vector(&inverse, point(fitted.normal)))
+            .ok_or_else(|| bad(CMD, "Cannot construct the mirror plane."))?;
     let name = match args.name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
         Some(name) => name.to_owned(),
         None => {
@@ -55,11 +56,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 .ok_or_else(|| bad(CMD, "Could not allocate a unique mirror plane name."))?
         }
     };
-    let result = super::super::features::add_feature(
-        s,
-        &json!({"name":name}),
-        FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane } },
-    )?;
+    let result = super::super::features::add_feature(s, &json!({"name":name}), FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane } })?;
     let feature = result["feature"].as_u64().ok_or_else(|| bad(CMD, "Mirror plane feature is missing."))?;
     s.doc_mut().metadata.0.insert(alignment::plane::owner_key(feature), owner);
     s.doc_mut().metadata.0.insert(

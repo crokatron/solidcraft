@@ -121,7 +121,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 }
             }
             for (index, (title, _, _)) in STAGES.iter().enumerate() {
-                let response = ui.selectable_label(state.stage == index, tr_label(title));
+                let response = crate::ui_kit::choice_chip(ui, tr_label(title), tr_label(title), state.stage == index);
                 solidcraft_ui_registry::publish_handle(&format!("workflow:stage:{index}"), response.rect.center());
                 if response.clicked() {
                     state.stage = index;
@@ -132,7 +132,8 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 ui.add(egui::Label::new(tr_label(guidance)).wrap());
                 for (id, label) in *tools {
                     let requires_scan = id.starts_with("mesh.") || *id == "scan.live_slice";
-                    let response = ui.add_enabled(!requires_scan || !state.source.is_empty(), egui::Button::new(tr_label(label)));
+                    let response =
+                        crate::ui_kit::button(ui, tr_label(label), crate::ui_kit::Button::Enabled(!requires_scan || !state.source.is_empty()));
                     solidcraft_ui_registry::publish_handle(&format!("workflow:{id}"), response.rect.center());
                     if response.clicked() {
                         command = Some(*id);

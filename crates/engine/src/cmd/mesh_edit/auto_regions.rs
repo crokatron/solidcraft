@@ -53,26 +53,19 @@ impl Session {
         if args.region.is_some_and(|i| i as usize >= groups.len()) {
             return Err(bad(ID, "detected region number is out of range"));
         }
-        let pts = src.mesh.positions.as_chunks::<3>().0;
-        let faces = src.mesh.triangles.as_chunks::<3>().0;
-        let world = |i: u32| {
-            faces[i as usize].map(|v| {
-                let [x, y, z] = pts[v as usize];
-                let p = apply_point(&src.frame, Vec3::new(x, y, z));
-                [p.x, p.y, p.z]
-            })
-        };
+        let faces = src.mesh.triangle_rows();
+        let world = |i| solidcraft_kernel::scan_edit_geometry::world_facet(&src.mesh.positions, faces, &src.frame, i).map_err(|e| bad(ID, e));
         let mut rows = Vec::with_capacity(groups.len().min(MAX_ROWS));
         for (id, &(seed, triangles)) in groups.iter().take(MAX_ROWS).enumerate() {
-            let [a, b, c] = world(seed);
-            rows.push(Patch { region: id as u32, seed, triangles, seed_point: std::array::from_fn(|i| (a[i] + b[i] + c[i]) / 3.) });
+            let seed_point = solidcraft_kernel::scan_edit_geometry::facet_center(world(seed)?);
+            rows.push(Patch { region: id as u32, seed, triangles, seed_point });
         }
         let mut overlay = Vec::new();
         let samples = faces.len().min(MAX_ROWS);
         for i in 0..samples {
             let j = i * (faces.len() - 1) / samples.saturating_sub(1).max(1);
             if ids[j] != u32::MAX {
-                overlay.push(Sample { region: ids[j], triangle: j as u32, points: world(j as u32) });
+                overlay.push(Sample { region: ids[j], triangle: j as u32, points: world(j as u32)? });
             }
         }
         let members = args.region.map(|region| ids.iter().enumerate().filter_map(|(i, &id)| (id == region).then_some(i as u32)).collect());
@@ -82,10 +75,7 @@ impl Session {
         } else {
             ids.into_iter()
                 .enumerate()
-                .filter_map(|(i, id)| {
-                    let [a, b, c] = faces[i].map(|v| pts[v as usize]);
-                    (a != b && b != c && c != a).then_some(id)
-                })
+                .filter_map(|(i, id)| solidcraft_kernel::scan_edit_geometry::distinct_facet(&src.mesh.positions, faces[i]).then_some(id))
                 .collect()
         };
         let palette_indices_b64 = args.palette.unwrap_or(false).then(|| {

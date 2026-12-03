@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "parts_library.nx_import": "انقر نقرًا مزدوجًا لفتح جزء NX. يمكن لميزة كتلة واحدة مدعومة الاحتفاظ بأبعادها المتحكمة الثلاثة. تُستورد الأجزاء الأخرى كأجسام صلبة عند توفرها."
+  },
+  "de": {
+    "parts_library.nx_import": "Doppelklicken, um das NX-Teil zu öffnen. Ein einzelnes unterstütztes Block-Feature kann seine drei steuernden Maße behalten. Andere Teile werden, sofern verfügbar, als Volumenkörper importiert."
+  },
+  "en": {
+    "parts_library.nx_import": "Double-click to open the NX part. A single supported Block feature can retain its three driving dimensions. Other parts import as solids when available."
+  },
+  "he": {
+    "parts_library.nx_import": "לחיצה כפולה פותחת את חלק ה־NX. תכונת בלוק יחידה שנתמכת יכולה לשמור על שלוש המידות המניעות שלה. חלקים אחרים מיובאים כגופים מוצקים כשאפשר."
+  },
+  "ja": {
+    "parts_library.nx_import": "ダブルクリックで NX パートを開きます。対応する単一のブロックフィーチャーは 3 つの駆動寸法を保持できます。他のパートは可能な場合にソリッドとしてインポートします。"
+  },
+  "ko": {
+    "parts_library.nx_import": "두 번 클릭하여 NX 파트를 엽니다. 지원되는 단일 블록 피처는 세 개의 구동 치수를 유지할 수 있습니다. 그 밖의 파트는 가능한 경우 솔리드로 가져옵니다."
+  },
+  "vi": {
+    "parts_library.nx_import": "Nhấp đúp để mở chi tiết NX. Một tính năng Block đơn lẻ được hỗ trợ có thể giữ lại ba kích thước điều khiển. Các chi tiết khác được nhập dưới dạng khối đặc khi có thể."
+  },
+  "zh": {
+    "parts_library.nx_import": "双击打开 NX 零件。支持的单个块特征可保留其三个驱动尺寸。其他零件会在可行时作为实体导入。"
+  }
+}

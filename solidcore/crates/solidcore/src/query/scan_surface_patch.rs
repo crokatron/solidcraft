@@ -12,7 +12,7 @@
 //! are capped there. All vertices and triangle centroids are checked for normal-
 //! direction residual, which is sampled error, not a Hausdorff certificate. No recursion.
 
-use super::scan_surface_fit::{PreparedRegion, ordered_uv_loops, trimmed_sheet};
+use super::scan_surface_fit::{ordered_uv_loops, trimmed_sheet, PreparedRegion};
 use crate::curve::curve::Curve;
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -101,7 +101,7 @@ impl Frame {
 }
 fn frame(region: &PreparedRegion, flow: Option<[f64; 3]>) -> Result<Frame> {
     let n = region.normal.unitize()?;
-    let desired = flow.map(Vec3::from).unwrap_or(region.x);
+    let desired = flow.map_or(region.x, Vec3::from);
     if !finite(desired) || !finite(region.center) {
         return Err(invalid("invalid freeform flow direction"));
     }
@@ -220,7 +220,7 @@ fn heights(region: &PreparedRegion, f: Frame, fairing: f64) -> Result<Vec<f64>> 
                         .ok_or_else(|| invalid("invalid fairness equation"))? = coefficient;
                 }
                 let extent = get(&f.size, direction)?;
-                let weight = fairing / 16. * (f.scale / extent).powi(4);
+                let weight = fairing / 16. * crate::math::det::powi(f.scale / extent, 4);
                 accumulate(&mut a, &mut b, &row, 0., weight)?;
             }
         }

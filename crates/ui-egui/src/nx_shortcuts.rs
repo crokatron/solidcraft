@@ -118,12 +118,12 @@ fn entry(profile: &str, action: &str, key: &str) -> Entry {
             Status::Unsupported
         },
     };
-    if let Some(id) = mapped {
-        if solidcraft_engine::find_command(id).is_none() {
-            entry.command_id = None;
-            entry.status = Status::Unsupported;
-            entry.note = format!("Command {id} is unavailable in this build");
-        }
+    if let Some(id) = mapped
+        && solidcraft_engine::find_command(id).is_none()
+    {
+        entry.command_id = None;
+        entry.status = Status::Unsupported;
+        entry.note = format!("Command {id} is unavailable in this build");
     }
     entry
 }

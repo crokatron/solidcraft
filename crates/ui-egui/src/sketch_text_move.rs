@@ -11,6 +11,17 @@ pub struct TextMove {
     copy: bool,
 }
 
+impl TextMove {
+    /// Reusable displacement only; the native text source is always selected afresh.
+    pub(crate) fn remember(&mut self, f: &mut crate::dialogs::memory::Fields<'_>) {
+        let [x, y, angle] = &mut self.values;
+        f.length("x", x);
+        f.length("y", y);
+        f.angle("angle", angle);
+        f.field("copy", &mut self.copy);
+    }
+}
+
 pub(crate) fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     if id != "sketch.move" {
         return None;
@@ -168,7 +179,7 @@ mod tests {
         let curve = h.app.session.doc.sketch(1).unwrap().curves[0].id.clone();
         h.app.session.execute("sketch.drag", &json!({"entity":curve,"from":[0,0],"to":[2,3],"live":true})).unwrap();
         h.app.viewport.text_drag = Some((checkpoint, link));
-        h.app.viewport.point_drag = Some((curve, 0, None));
+        h.app.viewport.point_drag = Some((curve, 0, None, solidcore_record::Vec2::ZERO, false));
         crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
         assert!(h.app.viewport.text_drag.is_none());
         assert!(h.app.viewport.point_drag.is_none());

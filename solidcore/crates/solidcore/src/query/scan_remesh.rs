@@ -330,7 +330,7 @@ fn blended(a: Chart, b: Chart) -> Chart {
         .map(|v: [f64; 2]| v.map(|x| x as f32));
     let color = a.color.zip(b.color).map(|(a, b)| {
         std::array::from_fn(|k| {
-            ((u16::from(*a.get(k).unwrap_or(&0)) + u16::from(*b.get(k).unwrap_or(&0)) + 1) / 2)
+            (u16::from(*a.get(k).unwrap_or(&0)) + u16::from(*b.get(k).unwrap_or(&0))).div_ceil(2)
                 as u8
         })
     });
@@ -598,7 +598,7 @@ fn interpolated_attributes(
             let w = weights(k)?;
             let mut value = Vec3::ZERO;
             for (j, &source) in normals.iter().enumerate() {
-                value = value + Vec3::from(source) * at(&w, j)?;
+                value += Vec3::from(source) * at(&w, j)?;
             }
             put(&mut result, i, vec_array(value.unitize_or_z()))?;
         }

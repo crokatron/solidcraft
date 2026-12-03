@@ -12,8 +12,8 @@
 //! that; now it is fitted in `t` with zero speed at P (its first two control points
 //! coincide) and an exact second derivative there. The fork: "the end rib has zero speed
 //! at P, its second derivative along T", "SMLib's check passes, and refuses the same
-//! curve on no edge (tests 3 and 14)" (with WR-668's `curve_check_zero_speed_tangent_end`,
-//! the fork's ecf1963).
+//! curve on no edge (tests 3 and 14)" (WR-668's zero-speed tangent end, the fork's
+//! ecf1963).
 //!
 //! The curvature-continuous round is the G^n section (WR-685; the executive's blend-curve
 //! section, which the fork's cd47efd built and whose rib this case was first written for,
@@ -34,6 +34,7 @@ use solidcore::boolean::api_brep::boolean_union;
 use solidcore::curve::curve::{Curve, CurveKind};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_curves as curves;
 use solidcore::query::api_queries::get_edges;
@@ -107,19 +108,8 @@ fn front_top(b: &Brep) -> EdgeId {
 /// Level 2 at every commit from 7102bc5 to 729f893.
 fn kernel() -> Kernel {
     let mut k = Kernel::default();
-    k.fixes.fillet_nx1_tangent_side_edge = true;
-    k.fixes.fillet_nx1_opposite_continuation_side_edge = true;
-    k.fixes.fillet_nx1_tangent_corner_edge = true;
     k.fixes.fillet_trace_reaches_rails = true;
-    k.fixes.fillet_rail_end_on_continued_surface = true;
-    k.fixes.fillet_run_on_past_far_end_only = true;
-    k.fixes.fillet_run_on_bspline_trims = true;
     k.fixes.fillet_chamfer_cone_on_arc = true;
-    k.fixes.fillet_torus_span_from_start_section = true;
-    k.fixes.cover_wraps_across_closed_seam = true;
-    k.fixes.bspline_check_min_radius = true;
-    k.fixes.curve_check_zero_speed_tangent_end = true;
-    k.fixes.oscillating_skips_failed_guesses = true;
     k
 }
 
@@ -132,7 +122,7 @@ fn front_gn_quadrature_volume(n: usize, w: f64) -> f64 {
     let integrand = |t: f64| -> f64 {
         let h = 1e-7;
         let pt = |u: f64| -> (f64, f64) {
-            let (a, b) = ((1.0 - u).powi(p_exp), u.powi(p_exp));
+            let (a, b) = (det::powi(1.0 - u, p_exp), det::powi(u, p_exp));
             let f = a / (a + b);
             let p1 = u / (1.0 - w + w * u);
             let p2 = u * (1.0 - w) / (1.0 - w * u);
@@ -222,7 +212,7 @@ fn g2_and_g3_front_round_gn_section_end_rib_and_quadrature_volumes() {
         } else {
             let d1 = d[1];
             assert!(d1.length() > 1.0, "n={cont} w={w_arg}: speed at P {d1:?}");
-            let off_t = d1.x.hypot(d1.y) / d1.length();
+            let off_t = det::hypot(d1.x, d1.y) / d1.length();
             assert!(off_t < 1e-2, "n={cont} w={w_arg}: tangent off T: {d1:?}");
         }
 

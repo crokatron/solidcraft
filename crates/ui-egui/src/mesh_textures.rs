@@ -1,6 +1,7 @@
 //! Authored mesh appearance prepared once beside the window and cached by immutable inputs.
 use crate::gpu::{SCAN_VERTEX_SIZE, ScanImage, ScanMesh, ScanPlacement};
 use solidcraft_engine::geom::{Mesh, mesh_appearance::MeshAppearance};
+use solidcraft_kernel::manipulation_geometry as mg;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -61,11 +62,11 @@ impl MeshTextures {
             }
             // Evict only the least recently used completed representation. Clearing all
             // entries on the fifth edit discarded the immediate undo states as well.
-            if state.entries.len() >= 4 {
-                if let Some(old) = state.order.iter().copied().find(|old| state.entries.get(old).is_some_and(|e| e.2.is_some())) {
-                    state.entries.remove(&old);
-                    state.order.retain(|key| *key != old);
-                }
+            if state.entries.len() >= 4
+                && let Some(old) = state.order.iter().copied().find(|old| state.entries.get(old).is_some_and(|e| e.2.is_some()))
+            {
+                state.entries.remove(&old);
+                state.order.retain(|key| *key != old);
             }
             state.order.push_back(key);
             state.entries.insert(key, (mesh.clone(), appearance.clone(), None));
@@ -100,7 +101,7 @@ impl MeshTextures {
     }
 }
 pub(crate) fn make(mesh: &Mesh, appearance: &MeshAppearance) -> Result<Vec<Arc<ScanMesh>>, String> {
-    let count = mesh.triangles.len();
+    let count = mesh.triangle_count();
     if (!appearance.corner_uvs.is_empty() && appearance.corner_uvs.len() != count)
         || (!appearance.corner_colors.is_empty() && appearance.corner_colors.len() != count)
         || (!appearance.triangle_materials.is_empty() && appearance.triangle_materials.len() != count)
@@ -121,20 +122,25 @@ pub(crate) fn make(mesh: &Mesh, appearance: &MeshAppearance) -> Result<Vec<Arc<S
         bytes.try_reserve_exact(len).map_err(|_| "cannot reserve scan texture vertices")?;
         groups.push(bytes);
     }
-    for (face, indices) in mesh.triangles.iter().enumerate() {
-        let m = appearance.triangle_materials.get(face).copied().unwrap_or(0) as usize;
-        let factor = appearance.materials.get(m).map_or([1.0; 4], |m| m.base_color);
-        let bytes = groups.get_mut(m).ok_or("scan material index out of range")?;
-        for (corner, index) in indices.iter().enumerate() {
-            let p = mesh.positions.get(*index as usize).ok_or("scan vertex index out of range")?;
-            let uv = appearance.corner_uvs.get(face).map_or([0.0; 2], |u| u[corner]);
-            let color = appearance.corner_colors.get(face).map_or([255; 4], |c| c[corner]);
-            for v in [p.x as f32, p.y as f32, p.z as f32, uv[0], 1.0 - uv[1]] {
-                bytes.extend_from_slice(&v.to_le_bytes());
+    let factors: Vec<_> = appearance.materials.iter().map(|m| m.base_color).collect();
+    mg::visit_textured_vertices(
+        mesh.triangle_indices(),
+        |index| mesh.positions.get(index as usize).map(|p| [p.x, p.y, p.z]),
+        mg::TextureCorners {
+            uvs: &appearance.corner_uvs,
+            colors: &appearance.corner_colors,
+            materials: &appearance.triangle_materials,
+            factors: &factors,
+        },
+        |material, values, color| {
+            let bytes = &mut groups[material];
+            for value in values {
+                bytes.extend_from_slice(&value.to_le_bytes());
             }
-            bytes.extend((0..4).map(|c| (f32::from(color[c]) * factor[c]).round().clamp(0.0, 255.0) as u8));
-        }
-    }
+            bytes.extend_from_slice(&color);
+        },
+    )
+    .map_err(str::to_owned)?;
     let white = Arc::new(ScanImage { size: [1, 1], rgba: Arc::new(vec![255; 4]) });
     let mut result = Vec::new();
     for (index, vertices) in groups.into_iter().enumerate().filter(|(_, v)| !v.is_empty()) {
@@ -157,12 +163,12 @@ struct Images {
 static IMAGES: LazyLock<Mutex<Images>> = LazyLock::new(|| Mutex::new(Images::default()));
 fn decoded_image(bytes: &Arc<[u8]>) -> Result<Arc<ScanImage>, String> {
     let mut cache = IMAGES.lock().map_err(|_| "scan image cache is unavailable")?;
-    if let Some(at) = cache.entries.iter().position(|(held, _)| Arc::ptr_eq(held, bytes)) {
-        if let Some(entry) = cache.entries.remove(at) {
-            let image = entry.1.clone();
-            cache.entries.push_back(entry);
-            return Ok(image);
-        }
+    if let Some(at) = cache.entries.iter().position(|(held, _)| Arc::ptr_eq(held, bytes))
+        && let Some(entry) = cache.entries.remove(at)
+    {
+        let image = entry.1.clone();
+        cache.entries.push_back(entry);
+        return Ok(image);
     }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes.as_ref())).with_guessed_format().map_err(|e| e.to_string())?;
     let mut limits = image::Limits::default();

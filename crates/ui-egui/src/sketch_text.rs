@@ -26,8 +26,6 @@ const KINDS: [ValueKind; FIELDS] =
 const FIELDS: usize = 6;
 /// The field shown in degrees, and the one without a unit.
 const ANGLE: usize = 3;
-/// The fields before this one (X, Y, Height, Angle) can hold an expression of parameters.
-const ANGLE_END: usize = 4;
 const LINE_SPACING: usize = 5;
 
 /// Starts the words' expression in the Text field (`='W' + number(Width)`, #9281).
@@ -36,9 +34,18 @@ const FORMULA: char = '=';
 /// No input is active: a click on the canvas picks no path until the Path chip is clicked.
 const NO_INPUT: usize = usize::MAX;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Existing,
+    Created,
+    PlacementReady,
+}
+
 /// The Edit Text dialog's state: the text being edited and its values as expressions.
 #[derive(Clone, Debug)]
 pub struct Tx {
+    session_uid: u64,
+    stage: Stage,
     sketch: u64,
     pub(crate) link: String,
     /// The words as typed, or `=` and the expression they follow.
@@ -231,7 +238,8 @@ fn source(app: &SolveApp, sketch: u64, link: &str) -> Option<Source> {
     let LinkSource::Text { text, at, height, angle, font, style, exprs } = &source.source else { return None };
     let values = [at.x, at.y, *height, *angle, style.letter_spacing, style.line_spacing];
     let text = exprs.text.as_ref().map_or_else(|| text.clone(), |e| format!("{FORMULA}{e}"));
-    let exprs = [exprs.x.clone(), exprs.y.clone(), exprs.height.clone(), exprs.angle.clone(), None, None];
+    let exprs =
+        [exprs.x.clone(), exprs.y.clone(), exprs.height.clone(), exprs.angle.clone(), exprs.letter_spacing.clone(), exprs.line_spacing.clone()];
     Some((text, font.clone().unwrap_or_default(), values, style.clone(), exprs))
 }
 
@@ -258,9 +266,10 @@ fn fields(original: &[f64; FIELDS], exprs: &[Option<String>; FIELDS], unit: &'st
 
 /// The dialog for a text: its Path input holds the curve the text follows; no input is active
 /// until the Path chip is clicked.
-fn dialog(tx: Box<Tx>) -> Dialog {
+fn dialog(app: &SolveApp, tx: Box<Tx>) -> Dialog {
     let inputs = inputs_for(&tx);
     let mut d = Dialog::new(Kind::Text(tx), inputs);
+    crate::dialogs::recall(app, &mut d);
     d.active = NO_INPUT;
     d
 }
@@ -292,13 +301,19 @@ fn kind_for(app: &SolveApp, entity: &str) -> Option<Kind> {
     let sketch = app.session.active_sketch?;
     let sk = app.session.doc.sketch(sketch).ok()?;
     let link = sk.curves.iter().find(|curve| curve.id == entity).and_then(|curve| curve.link.clone())?;
-    let (text, font, original, style, exprs) = source(app, sketch, &link)?;
+    kind_for_link(app, sketch, &link)
+}
+
+fn kind_for_link(app: &SolveApp, sketch: u64, link: &str) -> Option<Kind> {
+    let (text, font, original, style, exprs) = source(app, sketch, link)?;
     let (scale, unit) = crate::prefs::unit_scale(&app.session.doc.units);
     let values = fields(&original, &exprs, unit, scale);
     let mut tx = Tx {
-        initial_formula: formula_saved(app, sketch, &link),
+        session_uid: app.session.uid,
+        stage: Stage::Existing,
+        initial_formula: formula_saved(app, sketch, link),
         sketch,
-        link,
+        link: link.to_owned(),
         initial_text: text.clone(),
         text,
         initial_font: font.clone(),
@@ -337,7 +352,7 @@ pub(crate) fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 pub(crate) fn open(app: &mut SolveApp, entity: &str) {
     match kind_for(app, entity) {
         Some(Kind::Text(tx)) => {
-            app.dialog = Some(dialog(tx));
+            app.dialog = Some(dialog(app, tx));
             app.tool = None;
         }
         _ => app.set_status("Choose an outline belonging to sketch text", true),
@@ -347,7 +362,7 @@ pub(crate) fn open(app: &mut SolveApp, entity: &str) {
 /// The Text tool's click: put a placeholder text down at `at` (sketch coordinates) and open
 /// Edit Text on it, its text selected so that typing replaces it. Cancel takes it away again;
 /// OK keeps it as one undo step.
-pub(crate) fn place(app: &mut SolveApp, at: solidcore_record::Vec2, height: f64) {
+pub(crate) fn place(app: &mut SolveApp, at: solidcraft_kernel::api::record::Vec2, height: f64) {
     let Some(checkpoint) = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64()) else { return };
     let placed = app.run("sketch.text", json!({"text": PLACEHOLDER, "at": [at.x, at.y], "height": height}));
     let curve = placed.as_ref().ok().and_then(|v| v["curves"].get(0)?.as_str().map(str::to_owned));
@@ -355,7 +370,8 @@ pub(crate) fn place(app: &mut SolveApp, at: solidcore_record::Vec2, height: f64)
         Some(Kind::Text(mut tx)) => {
             tx.start = Some(checkpoint);
             tx.folded = true;
-            app.dialog = Some(dialog(tx));
+            tx.stage = Stage::Created;
+            app.dialog = Some(dialog(app, tx));
             app.tool = None;
         }
         _ => {
@@ -384,6 +400,12 @@ fn folded<T>(app: &mut SolveApp, k: &mut Tx, run: impl FnOnce(&mut SolveApp) -> 
 /// no text (an empty one, a half-typed value) leave the last good preview.
 /// A changed preview returns its result for the dialog's error row; unchanged fields keep it.
 pub(crate) fn preview(app: &mut SolveApp, k: &mut Tx) -> Option<Result<(), String>> {
+    if !current_context(app, k) {
+        return Some(Err(tr!("sketch_text.context_changed").to_string()));
+    }
+    if k.stage == Stage::PlacementReady {
+        return None;
+    }
     let Ok(params) = edit_params(app, k) else { return None };
     if k.tried.as_ref() == Some(&params) {
         return None;
@@ -431,6 +453,12 @@ fn value_of_definition(v: &mut Value) {
 /// OK: the fields' final edit (which also brings the features after the sketch up to date), in
 /// the dialog's one undo step.
 pub(crate) fn apply(app: &mut SolveApp, k: &mut Tx) -> Result<(), String> {
+    if !current_context(app, k) {
+        return Err(tr!("sketch_text.context_changed").to_string());
+    }
+    if k.stage == Stage::PlacementReady {
+        return Ok(());
+    }
     let params = edit_params(app, k)?;
     folded(app, k, |app| app.run("sketch.edit_text", params))?;
     k.shown = source(app, k.sketch, &k.link);
@@ -440,9 +468,139 @@ pub(crate) fn apply(app: &mut SolveApp, k: &mut Tx) -> Result<(), String> {
 /// The dialog closed: applied, its changes stay; otherwise the design goes back to how it was
 /// before them (a placed text goes away).
 pub(crate) fn closed(app: &mut SolveApp, k: &mut Tx, applied: bool) {
-    if let Some(checkpoint) = k.start.take() {
-        let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint, "forget": applied}));
+    if let Some(checkpoint) = k.start.take()
+        && k.session_uid == app.session.uid
+    {
+        // A different sketch is not a license to roll its document back. Its
+        // old preview checkpoint can only be forgotten, never restored there.
+        let forget = applied || app.session.active_sketch != Some(k.sketch);
+        let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint, "forget": forget}));
     }
+}
+
+fn current_context(app: &SolveApp, k: &Tx) -> bool {
+    app.session.uid == k.session_uid && app.session.active_sketch == Some(k.sketch) && app.session.doc.sketch(k.sketch).is_ok()
+}
+
+/// Only a successful Apply moves the Cancel/Undo boundary forward. Existing
+/// text keeps its own path; repeated creation carries no source or path id.
+pub(crate) fn rearm(app: &mut SolveApp, d: &mut Dialog) -> Result<(), String> {
+    let Kind::Text(k) = &mut d.kind else { return Ok(()) };
+    if k.stage == Stage::PlacementReady {
+        return Ok(());
+    }
+    let created = k.stage == Stage::Created;
+    let Some(Kind::Text(mut next)) = kind_for_link(app, k.sketch, &k.link) else {
+        closed(app, k, true);
+        return Err(tr!("sketch_text.context_changed").to_string());
+    };
+    if created {
+        let text = app
+            .session
+            .doc
+            .sketch(k.sketch)
+            .ok()
+            .and_then(|sk| sk.link(&k.link))
+            .and_then(|link| match &link.source {
+                LinkSource::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| tr!("sketch_text.context_changed").to_string())?;
+        next.stage = Stage::PlacementReady;
+        next.link.clear();
+        next.text = text.clone();
+        next.initial_text = text;
+        next.initial_formula = false;
+        next.style.path = None;
+        next.style.reverse = false;
+        next.initial_style = next.style.clone();
+        next.exprs = Default::default();
+        let (scale, unit) = crate::prefs::unit_scale(&app.session.doc.units);
+        next.values = fields(&next.original, &next.exprs, unit, scale);
+        next.initial = next.values.clone();
+        next.tried = None;
+        next.shown = None;
+        next.focus = false;
+    }
+    closed(app, k, true);
+    d.inputs = inputs_for(&next);
+    d.active = NO_INPUT;
+    d.kind = Kind::Text(next);
+    d.error = None;
+    d.refused = None;
+    app.preview.reset();
+    Ok(())
+}
+
+fn place_next(app: &mut SolveApp, at: solidcraft_kernel::api::record::Vec2) -> Result<(), String> {
+    let Some(mut d) = app.dialog.take() else { return Err(tr!("sketch_text.context_changed").to_string()) };
+    let result = (|| {
+        let Kind::Text(k) = &mut d.kind else { return Err(tr!("sketch_text.context_changed").to_string()) };
+        if !current_context(app, k) || k.stage != Stage::PlacementReady {
+            return Err(tr!("sketch_text.context_changed").to_string());
+        }
+        let mut template = (**k).clone();
+        template.values[0] = format!("{} mm", at.x);
+        template.values[1] = format!("{} mm", at.y);
+        let mut params = edit_params(app, &template)?;
+        let angle = crate::length_input::eval(&app.session.doc, &template.values[ANGLE], ValueKind::Angle).map_err(|e| e.to_string())?;
+        let object = params.as_object_mut().ok_or_else(|| tr!("sketch_text.context_changed").to_string())?;
+        object.remove("link");
+        object.insert("font".into(), json!(template.font));
+        object.insert("angle".into(), json!(angle.to_degrees()));
+        let checkpoint = app.session.execute("edit.checkpoint", &json!({})).map_err(|e| e.to_string())?["checkpoint"]
+            .as_u64()
+            .ok_or_else(|| tr!("sketch_text.context_changed").to_string())?;
+        let placed = app.run("sketch.text", params);
+        let next = placed.as_ref().ok().and_then(|reply| reply["curves"].get(0)).and_then(Value::as_str).and_then(|curve| kind_for(app, curve));
+        match next {
+            Some(Kind::Text(mut next)) => {
+                next.stage = Stage::Created;
+                next.start = Some(checkpoint);
+                next.folded = true;
+                d.inputs = inputs_for(&next);
+                d.active = NO_INPUT;
+                d.kind = Kind::Text(next);
+                d.error = None;
+                Ok(())
+            }
+            _ => {
+                let forget = placed.is_err();
+                let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint":checkpoint,"forget":forget}));
+                Err(placed.err().unwrap_or_else(|| tr!("sketch_text.context_changed").to_string()))
+            }
+        }
+    })();
+    if let Err(error) = &result {
+        d.error = Some(error.clone());
+    }
+    app.dialog = Some(d);
+    result
+}
+
+/// Placement is a UI input state only: no placeholder or duplicate is created
+/// until a deliberate click in the owning sketch's viewport.
+pub(crate) fn placement_input(
+    app: &mut SolveApp,
+    ui: &egui::Ui,
+    proj: &crate::viewport::Proj,
+    pos: Option<egui::Pos2>,
+    inside: bool,
+    click: bool,
+) -> bool {
+    let ready = matches!(app.dialog.as_ref().map(|d| &d.kind),Some(Kind::Text(k)) if k.stage==Stage::PlacementReady && current_context(app,k)
+        && crate::sketch_view::active_sketch(app)==Some(k.sketch));
+    if !ready || !inside {
+        return false;
+    }
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    if click
+        && let Some(at) = pos.and_then(|p| crate::viewport::sketch_point_at(app, proj, p).map(|(at, _)| at))
+        && let Err(error) = place_next(app, at)
+    {
+        app.set_status(error, true);
+    }
+    true
 }
 
 /// Is the Edit Text dialog open?
@@ -454,6 +612,13 @@ pub(crate) fn editing(app: &SolveApp) -> bool {
 /// text deleted or undone). Other design changes leave it open; when the saved source itself
 /// changed (undo, a script), fields the user has not touched follow it.
 pub(crate) fn refresh(app: &SolveApp, k: &mut Tx) -> bool {
+    if !current_context(app, k) {
+        return false;
+    }
+    if k.stage == Stage::PlacementReady {
+        return true;
+    }
+    let untouched = k.text == k.initial_text && k.font == k.initial_font && k.values == k.initial && k.style == k.initial_style;
     let Some(current) = source(app, k.sketch, &k.link) else { return false };
     // What the live preview made is the dialog's own doing.
     if k.shown.as_ref() == Some(&current) {
@@ -492,6 +657,9 @@ pub(crate) fn refresh(app: &SolveApp, k: &mut Tx) -> bool {
         }
         k.initial_font = font;
     }
+    if untouched {
+        k.tried = edit_params(app, k).ok();
+    }
     true
 }
 
@@ -510,8 +678,17 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], activ
     if ui.memory(|m| m.has_focus(id)) {
         enter |= ui.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     }
-    let response = ui_kit::multiline_text_field(ui, "Text", id, &mut k.text).backing_on_hover_text(solidcraft_ui_text::tr("sketch_text.formula"));
+    let response = ui_kit::multiline_text_field(ui, "Text", id, &mut k.text).backing_on_hover_text(tr!("sketch_text.formula"));
     crate::scenario::publish_handle("dialog:Text", response.rect.center());
+    // Say how to type several lines: Enter finishes the text, so it is not found by trying (#16738).
+    // The words are only there while the Text box has focus, as #17121's review asked; the line keeps
+    // its height either way, so the rows under it do not move when the Text box loses focus.
+    let new_line_hint = tr!("sketch_text.new_line_hint");
+    if ui.memory(|m| m.has_focus(id)) {
+        ui_kit::text(ui, new_line_hint, ui_kit::Text::Hint("sketch_text_new_line"));
+    } else {
+        ui_kit::hint_space(ui, new_line_hint);
+    }
     if k.focus {
         response.request_focus();
         let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
@@ -525,11 +702,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], activ
         k.style.bold = false;
     }
     ui_kit::row(ui, "Font", |ui| font_row(ui, k));
-    let emphasis = ui_kit::EmphasisLabels {
-        bold: solidcraft_ui_text::tr("sketch_text.bold"),
-        italic: solidcraft_ui_text::tr("sketch_text.italic"),
-        no_bold: solidcraft_ui_text::tr("sketch_text.no_bold"),
-    };
+    let emphasis = ui_kit::EmphasisLabels { bold: tr!("sketch_text.bold"), italic: tr!("sketch_text.italic"), no_bold: tr!("sketch_text.no_bold") };
     ui_kit::row(ui, "Style", |ui| ui_kit::text_emphasis(ui, &mut k.style.bold, &mut k.style.italic, font_has_bold, &emphasis));
     ui_kit::row(ui, "Alignment", |ui| {
         let mut selected = match k.style.align {
@@ -537,7 +710,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], activ
             TextAlign::Center => 1,
             TextAlign::Right => 2,
         };
-        let labels = ["sketch_text.align_left", "sketch_text.align_center", "sketch_text.align_right"].map(solidcraft_ui_text::tr);
+        let labels = ["sketch_text.align_left", "sketch_text.align_center", "sketch_text.align_right"].map(solidcraft_ui_text::tr_by_id);
         ui_kit::segmented(ui, &mut selected, &labels, ui_kit::Segments { compact: true, glyphs: Some(&paragraph_glyph), ..Default::default() });
         k.style.align = match selected {
             1 => TextAlign::Center,
@@ -555,7 +728,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], activ
             [TextVerticalAlign::Baseline, TextVerticalAlign::Top, TextVerticalAlign::Middle, TextVerticalAlign::Bottom];
         let mut selected = ORDER.iter().position(|v| *v == k.style.vertical_align).unwrap_or(0);
         let labels = ["sketch_text.valign_baseline", "sketch_text.valign_top", "sketch_text.valign_middle", "sketch_text.valign_bottom"]
-            .map(solidcraft_ui_text::tr);
+            .map(solidcraft_ui_text::tr_by_id);
         // Four worded segments do not fit the dialog's width: each shows "Ag" with a line where the anchor is.
         let glyph = |p: &egui::Painter, r: egui::Rect, i: usize, ink: egui::Color32| {
             vertical_glyph(p, r, ORDER.get(i).copied().unwrap_or_default(), ink);
@@ -577,7 +750,7 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], activ
         let response = ui.add_enabled_ui(!on_path, |ui| ui_kit::value_pair(ui, "Position", [x, y], ["X", "Y"], None));
         enter |= response.inner;
         if on_path {
-            response.response.backing_on_disabled_hover_text(solidcraft_ui_text::tr("sketch_text.on_path"));
+            response.response.backing_on_disabled_hover_text(tr!("sketch_text.on_path"));
         }
     }
     for (i, (label, value)) in LABELS.iter().skip(2).zip(rest).enumerate() {
@@ -585,10 +758,14 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], activ
         let response = ui.add_enabled_ui(!(on_path && index == ANGLE), |ui| ui_kit::row(ui, label, |ui| ui_kit::field(ui, value)));
         enter |= response.inner;
         if on_path && index == ANGLE {
-            response.response.backing_on_disabled_hover_text(solidcraft_ui_text::tr("sketch_text.on_path"));
+            response.response.backing_on_disabled_hover_text(tr!("sketch_text.on_path"));
         }
     }
-    path_row(ui, k, inputs, active);
+    if k.stage == Stage::PlacementReady {
+        ui_kit::text(ui, tr!("sketch_text.place_next"), ui_kit::Text::Hint("text-placement-ready"));
+    } else {
+        path_row(ui, k, inputs, active);
+    }
     enter
 }
 
@@ -597,10 +774,9 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], activ
 fn path_row(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], active: &mut usize) {
     ui_kit::row(ui, "Path", |ui| {
         let on = k.style.path.is_some();
-        let text =
-            if on { solidcraft_ui_text::format("dialog.selected_count", &[("count", "1")]) } else { solidcraft_ui_text::tr("dialog.select").into() };
+        let text = if on { tr!("dialog.selected_count", count = "1") } else { tr!("dialog.select").into() };
         let chip = ui_kit::selection_field(ui, &text, ui_kit::Selection { active: k.picking, filled: on })
-            .backing_on_hover_text(solidcraft_ui_text::tr("sketch_text.path_hint"));
+            .backing_on_hover_text(tr!("sketch_text.path_hint"));
         let chip_rect = chip.rect;
         crate::scenario::publish_handle("dialog:Path", chip.rect.center());
         if chip.clicked() {
@@ -701,14 +877,14 @@ fn vertical_glyph(p: &egui::Painter, r: egui::Rect, align: TextVerticalAlign, in
 }
 
 fn font_row(ui: &mut egui::Ui, k: &mut Tx) {
-    let builtin = solidcraft_ui_text::format("sketch_text.builtin_font", &[("family", solidcraft_engine::sketch::DEFAULT_FONT_FAMILY)]);
+    let builtin = tr!("sketch_text.builtin_font", family = solidcraft_engine::sketch::DEFAULT_FONT_FAMILY);
     let current = if k.font.trim().is_empty() { builtin.clone() } else { k.font.clone() };
     let families = families(ui.ctx());
     let mut options = vec![ui_kit::SearchOption { value: "", label: &builtin, handle: Some("dialog:Font built-in") }];
     if let Some(list) = &families {
         options.extend(list.iter().map(|family| ui_kit::SearchOption { value: family, label: family, handle: None }));
     }
-    let custom = is_font_file(&k.font_filter).then(|| solidcraft_ui_text::format("sketch_text.use_font_file", &[("path", k.font_filter.trim())]));
+    let custom = is_font_file(&k.font_filter).then(|| tr!("sketch_text.use_font_file", path = k.font_filter.trim()));
     if let Some(font) = ui_kit::searchable_dropdown(
         ui,
         "sketch_text_font",
@@ -716,7 +892,7 @@ fn font_row(ui: &mut egui::Ui, k: &mut Tx) {
         &mut k.font_filter,
         &options,
         custom.as_deref(),
-        families.is_none().then(|| solidcraft_ui_text::tr("sketch_text.loading_fonts")),
+        families.is_none().then(|| tr!("sketch_text.loading_fonts")),
     ) {
         k.font = font;
         k.font_filter.clear();
@@ -726,24 +902,29 @@ fn font_row(ui: &mut egui::Ui, k: &mut Tx) {
 /// The command OK runs. Fields take expressions with units and parameters; a bare number is
 /// in the design's units (lengths) or degrees (angle).
 pub(crate) fn commands(app: &SolveApp, k: &Tx) -> Result<Vec<(String, Value)>, String> {
+    if !current_context(app, k) {
+        return Err(tr!("sketch_text.context_changed").to_string());
+    }
+    if k.stage == Stage::PlacementReady {
+        return Ok(Vec::new());
+    }
     Ok(vec![("sketch.edit_text".into(), edit_params(app, k)?)])
 }
 
-/// `sketch.edit_text`'s parameters for the fields as they are. X, Y, Height and Angle go as
-/// numbers, or as their expressions when these name parameters (the text then follows them): an
-/// untouched field that holds one keeps it.
+/// `sketch.edit_text`'s parameters for the fields as they are. Each field goes as a number, or as
+/// its expression when this names parameters (the text then follows them): an untouched field
+/// that holds one keeps it.
 fn edit_params(app: &SolveApp, k: &Tx) -> Result<Value, String> {
     let doc = &app.session.doc;
-    let mut out = [0.0; FIELDS];
     let mut sent: [Value; FIELDS] = std::array::from_fn(|_| Value::Null);
-    for (i, slot) in out.iter_mut().enumerate() {
+    for (i, out) in sent.iter_mut().enumerate() {
         let (Some(value), Some(initial), Some(original), Some(kind), Some(label)) =
             (k.values.get(i), k.initial.get(i), k.original.get(i), KINDS.get(i), LABELS.get(i))
         else {
             return Err("missing value".into());
         };
         let given = k.exprs.get(i).and_then(Option::as_ref).filter(|_| value == initial);
-        *slot = if value == initial {
+        let number = if value == initial {
             *original
         } else {
             let typed = crate::length_input::expression(doc, value, *kind);
@@ -754,16 +935,15 @@ fn edit_params(app: &SolveApp, k: &Tx) -> Result<Value, String> {
             v
         };
         // A field that names parameters, or names its value (`h = 10`, #4071), goes as typed.
-        let names_parameters = i < ANGLE_END
-            && (!solidcraft_engine::doc::expr::references(value).is_empty() || solidcraft_engine::doc::expr::definition(value).is_some());
-        sent[i] = match given {
+        let names_parameters =
+            !solidcraft_engine::doc::expr::references(value).is_empty() || solidcraft_engine::doc::expr::definition(value).is_some();
+        *out = match given {
             Some(e) => json!(e),
             None if value != initial && names_parameters => json!(value.trim()),
-            None => json!(if i == ANGLE { slot.to_degrees() } else { *slot }),
+            None => json!(if i == ANGLE { number.to_degrees() } else { number }),
         };
     }
-    let [_, _, _, _, letter_spacing, line_spacing] = out;
-    let [sent_x, sent_y, sent_height, sent_angle, ..] = sent;
+    let [sent_x, sent_y, sent_height, sent_angle, letter_spacing, line_spacing] = sent;
     let align = match k.style.align {
         TextAlign::Left => "left",
         TextAlign::Center => "center",
@@ -967,7 +1147,7 @@ mod tests {
         let sk = h.app.session.doc.sketch(sid).unwrap();
         let expected = LinkSource::Text {
             text: "O".into(),
-            at: solidcore_record::Vec2::new(25.0, 12.0),
+            at: solidcraft_kernel::api::record::Vec2::new(25.0, 12.0),
             height: 20.0,
             angle: std::f64::consts::FRAC_PI_2,
             font: None,
@@ -1024,7 +1204,7 @@ mod tests {
     fn the_font_row_sets_keeps_and_clears_the_font_of_a_text() {
         // The repository's second font, BIZ UDPGothic: its "I" is 17.6385 mm² at a capital height of 10 mm, the built-in
         // font's 13.5557 mm².
-        let font = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf");
+        let font = concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf");
         let (mut h, link, _) = setup();
         // The dialog closes with the selection; the text's first outline is selected again to open it.
         let reopen = |h: &mut Harness| {
@@ -1122,11 +1302,12 @@ mod tests {
         h.app.session.selection.push(Sel::SketchCurve { id: other["curves"][0].as_str().unwrap().into(), sketch: None });
         assert!(selected_entity(&h.app).is_none());
         assert!(!crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport).iter().any(|item| item.id == "sketch.edit_text"));
-        h.app.session.selection = vec![Sel::SketchCurve { id: curve, sketch: None }];
+        h.app.session.selection = vec![Sel::SketchCurve { id: curve.clone(), sketch: None }];
         h.app.start("sketch.edit_text");
         assert!(editing(&h.app));
         h.app.start("sketch.line");
         assert!(!editing(&h.app));
+        h.app.session.selection = vec![Sel::SketchCurve { id: curve, sketch: None }];
         h.app.start("sketch.edit_text");
         assert!(editing(&h.app));
         crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
@@ -1195,7 +1376,7 @@ mod tests {
     fn exprs_of(h: &Harness, link: &str) -> solidcraft_engine::sketch::TextExprs {
         let sid = h.app.session.active_sketch.unwrap();
         let LinkSource::Text { exprs, .. } = h.app.session.doc.sketch(sid).unwrap().link(link).unwrap().source.clone() else { panic!("text source") };
-        exprs
+        *exprs
     }
 
     #[test]
@@ -1264,6 +1445,47 @@ mod tests {
         h.frames(2);
         ok(&mut h);
         assert!(editing(&h.app), "the dialog stays open on a field that cannot be used");
+    }
+
+    /// #21814: Letter Spacing and Line Spacing take parameters like Height: OK keeps the
+    /// expressions, reopened the fields show them, and the spacing follows the parameters.
+    #[test]
+    fn spacing_fields_that_name_parameters_stay_expressions() {
+        let (mut h, link, _) = setup();
+        h.app.run("parameters.add", json!({"name":"gap","expression":"1 mm"})).unwrap();
+        h.app.run("parameters.add", json!({"name":"lines","expression":"1.5","unit":""})).unwrap();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Letter Spacing", "gap * 2");
+        replace(&mut h, "dialog:Line Spacing", "lines");
+        ok(&mut h);
+        assert!(!editing(&h.app), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        let exprs = exprs_of(&h, &link);
+        assert_eq!((exprs.letter_spacing.as_deref(), exprs.line_spacing.as_deref()), (Some("gap * 2"), Some("lines")));
+        let style = style_of(&h, &link);
+        assert_eq!((style.letter_spacing, style.line_spacing), (2.0, 1.5));
+
+        // Reopened, the fields show the expressions; an untouched OK keeps them, and the numbers
+        // follow a changed parameter.
+        h.app.run("parameters.change", json!({"name":"lines","expression":"2"})).unwrap();
+        select_text(&mut h, &link);
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        assert_eq!((tx(&h.app).values[4].as_str(), tx(&h.app).values[5].as_str()), ("gap * 2", "lines"));
+        ok(&mut h);
+        let exprs = exprs_of(&h, &link);
+        assert_eq!((exprs.letter_spacing.as_deref(), exprs.line_spacing.as_deref()), (Some("gap * 2"), Some("lines")));
+        assert_eq!(style_of(&h, &link).line_spacing, 2.0);
+
+        // A number typed over an expression replaces it.
+        select_text(&mut h, &link);
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Line Spacing", "1.2");
+        ok(&mut h);
+        let exprs = exprs_of(&h, &link);
+        assert_eq!((exprs.letter_spacing.as_deref(), exprs.line_spacing), (Some("gap * 2"), None));
+        assert_eq!(style_of(&h, &link).line_spacing, 1.2);
     }
 
     fn words_of(h: &Harness, link: &str) -> String {
@@ -1387,7 +1609,7 @@ mod tests {
         // A placeholder is down at once, Edit Text is open on it with the text selected, and the tool has ended.
         assert!(editing(&h.app));
         assert!(h.app.tool.is_none());
-        let at = solidcore_record::Vec2::new(5.0, 5.0);
+        let at = solidcraft_kernel::api::record::Vec2::new(5.0, 5.0);
         assert!(matches!(texts(&h).as_slice(), [LinkSource::Text { text, at: a, .. }] if text == PLACEHOLDER && a.dist(at) < 1e-9));
         // Typing replaces it, and the canvas follows every key.
         h.step(&json!({"text":"Hi"})).unwrap();
@@ -1454,6 +1676,8 @@ mod tests {
         let (mut h, link, _) = setup();
         h.app.start("sketch.edit_text");
         h.frames(3);
+        // The dialog says how (#16738).
+        assert!(h.widget(tr!("sketch_text.new_line_hint")).is_some(), "the new-line hint under the Text box");
         h.step(&json!({"text":"A"})).unwrap();
         h.step(&json!({"key":"Enter","shift":true})).unwrap();
         h.step(&json!({"text":"B"})).unwrap();
@@ -1465,6 +1689,23 @@ mod tests {
         assert!(!editing(&h.app));
         let sid = h.app.session.active_sketch.unwrap();
         assert!(matches!(&h.app.session.doc.sketch(sid).unwrap().link(&link).unwrap().source, LinkSource::Text { text, .. } if text == "A\nB"));
+    }
+
+    /// The hint is there while the Text box is being typed in, and gone once the focus is elsewhere
+    /// (#17121 review). The rest of the dialog stays where it is when it goes.
+    #[test]
+    fn the_new_line_hint_shows_only_while_the_text_box_has_focus() {
+        let (mut h, _, _) = setup();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        let hint = tr!("sketch_text.new_line_hint");
+        assert!(h.widget(hint).is_some(), "the new-line hint under the Text box");
+        let footer = h.widget("OK").expect("the dialog's OK button");
+        let focused = h.ctx.memory(|memory| memory.focused());
+        h.ctx.memory_mut(|memory| focused.into_iter().for_each(|id| memory.surrender_focus(id)));
+        h.frames(2);
+        assert!(h.widget(hint).is_none(), "no new-line hint while the Text box is not focused");
+        assert_eq!(h.widget("OK"), Some(footer), "the fields under the hint do not move when it goes away");
     }
 
     /// "IO" (10 mm) seen from the top: the profile of the I, and those of the O's ring and its counter.
@@ -1518,7 +1759,7 @@ mod tests {
         };
         let whole = area(&h, &text_profiles(&h.app.session, sid, i).unwrap());
         // The I's stem, below where the rectangle's top will cross it.
-        let stem = solidcore_record::Vec2::new(h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles[i].centroid.x, 2.0);
+        let stem = solidcraft_kernel::api::record::Vec2::new(h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles[i].centroid.x, 2.0);
         h.app.run("sketch.rectangle.two_point", json!({"p0":[-5,-5],"p1":[40,8]})).unwrap();
         let state = h.app.session.world_state().unwrap();
         let profiles = &state.sketch(sid).unwrap().profiles;
@@ -1527,7 +1768,7 @@ mod tests {
         assert_eq!(picked[0], below);
         assert!(picked.len() > 2, "the letters are cut in pieces: {picked:?}");
         assert!((area(&h, &picked) - whole).abs() < 1e-5 * whole, "{} {whole}", area(&h, &picked));
-        let round = solidcraft_engine::sketch::profile_at_point(profiles, solidcore_record::Vec2::new(-3.0, -3.0)).unwrap();
+        let round = solidcraft_engine::sketch::profile_at_point(profiles, solidcraft_kernel::api::record::Vec2::new(-3.0, -3.0)).unwrap();
         assert!(text_profiles(&h.app.session, sid, round).is_none());
     }
 
@@ -1677,5 +1918,227 @@ mod tests {
         assert_eq!(style_of(&h, &link).path, None);
         h.step(&json!({"widget":"Cancel"})).unwrap();
         assert_eq!(style_of(&h, &link), TextStyle::default());
+    }
+    fn repeat_text(h: &mut Harness) {
+        h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+        h.frames(3);
+        assert!(editing(&h.app), "Apply must keep the Text popup open");
+        assert!(h.app.dialog.as_ref().unwrap().error.is_none(), "{:?}", h.app.dialog.as_ref().unwrap().error);
+    }
+
+    #[test]
+    fn text_apply_commits_a_new_cancel_boundary_and_ok_still_finishes() {
+        let (mut h, _, _) = setup();
+        let baseline = h.app.session.doc.to_json();
+        let undo = h.app.session.undo.len();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Text", "Applied");
+        repeat_text(&mut h);
+        let applied = h.app.session.doc.to_json();
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        assert!(tx(&h.app).start.is_none());
+        replace(&mut h, "dialog:Text", "Pending");
+        h.frames(2);
+        assert!(tx(&h.app).start.is_some());
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        h.frames(3);
+        assert!(!editing(&h.app));
+        assert_eq!(h.app.session.doc.to_json(), applied);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), baseline);
+    }
+
+    #[test]
+    fn successive_text_applies_have_independent_undo_steps_without_live_replay() {
+        let (mut h, _, _) = setup();
+        let baseline = h.app.session.doc.to_json();
+        let undo = h.app.session.undo.len();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Text", "First");
+        repeat_text(&mut h);
+        let first = h.app.session.doc.to_json();
+        replace(&mut h, "dialog:Text", "Second");
+        repeat_text(&mut h);
+        assert_eq!(h.app.session.undo.len(), undo + 2);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(4);
+        assert_eq!(h.app.session.doc.to_json(), first);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(4);
+        assert_eq!(h.app.session.doc.to_json(), baseline);
+        assert_eq!(h.app.session.undo.len(), undo);
+        ok(&mut h);
+        assert!(!editing(&h.app));
+    }
+
+    #[test]
+    fn creation_apply_waits_without_a_placeholder_and_cancel_keeps_applied_text() {
+        let (mut h, undo) = text_tool();
+        let baseline = h.app.session.doc.to_json();
+        h.step(&json!({"click":{"sketch":[0,0]}})).unwrap();
+        h.frames(2);
+        replace(&mut h, "dialog:Text", "Repeat");
+        replace(&mut h, "dialog:Height", "5 mm");
+        replace(&mut h, "dialog:Angle", "30 deg");
+        repeat_text(&mut h);
+        let first = h.app.session.doc.to_json();
+        assert_eq!(texts(&h).len(), 1);
+        assert_eq!(tx(&h.app).stage, Stage::PlacementReady);
+        assert!(tx(&h.app).link.is_empty());
+        assert!(tx(&h.app).style.path.is_none() && tx(&h.app).exprs.iter().all(Option::is_none));
+        h.frames(15);
+        assert_eq!(h.app.session.doc.to_json(), first);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        // Keep the requested world location. Move the popup away rather than
+        // clicking through its input fields when [20,0] projects under the card.
+        let [title_x, title_y] = h.at(&json!({"handle":"dialog:title"})).unwrap();
+        h.step(&json!({"drag":[[title_x,title_y],[350.0,title_y]]})).unwrap();
+        h.frames(5);
+        let [x, y] = h.at(&json!({"sketch":[20,0]})).unwrap();
+        let at = egui::pos2(x as f32, y as f32);
+        assert!(h.app.viewport.rect.unwrap().contains(at));
+        assert!(!h.app.viewport.dialog_rect.unwrap().contains(at), "the repeat placement click must reach the canvas");
+        h.step(&json!({"click":{"sketch":[20,0]}})).unwrap();
+        h.frames(3);
+        assert_eq!(tx(&h.app).stage, Stage::Created);
+        assert_eq!(texts(&h).len(), 2);
+        let last = texts(&h).pop().unwrap();
+        assert!(
+            matches!(last,LinkSource::Text{text,height,angle,at,..} if text=="Repeat" && (height-5.).abs()<1e-8 && (angle-std::f64::consts::PI/6.).abs()<1e-8 && at.dist(solidcraft_kernel::api::record::Vec2::new(20.,0.))<1e-8)
+        );
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.doc.to_json(), first);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), baseline);
+    }
+
+    #[test]
+    fn creation_apply_ready_ok_finishes_without_duplicate_or_extra_undo() {
+        let (mut h, undo) = text_tool();
+        h.step(&json!({"click":{"sketch":[5,5]}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"text":"Kept"})).unwrap();
+        repeat_text(&mut h);
+        let first = h.app.session.doc.to_json();
+        ok(&mut h);
+        assert!(!editing(&h.app));
+        assert_eq!(texts(&h).len(), 1);
+        assert_eq!(h.app.session.doc.to_json(), first);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+    }
+
+    #[test]
+    fn failed_text_apply_keeps_the_pending_checkpoint_and_cancel_baseline() {
+        let (mut h, _, _) = setup();
+        let baseline = h.app.session.doc.to_json();
+        let undo = h.app.session.undo.len();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Text", "Pending");
+        h.frames(2);
+        let checkpoint = tx(&h.app).start;
+        assert!(checkpoint.is_some());
+        replace(&mut h, "dialog:Height", "0 mm");
+        h.frames(2);
+        let last_good = h.app.session.doc.to_json();
+        h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+        h.frames(3);
+        assert!(editing(&h.app));
+        assert_eq!(tx(&h.app).start, checkpoint);
+        assert_eq!(h.app.session.doc.to_json(), last_good);
+        assert!(h.app.dialog.as_ref().unwrap().error.is_some());
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.doc.to_json(), baseline);
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
+
+    #[test]
+    fn stationary_middle_click_applies_text_but_middle_drag_only_orbits() {
+        let (mut h, _, _) = setup();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Text", "Applied");
+        h.frames(2);
+        assert!(tx(&h.app).start.is_some());
+        let rect = h.app.viewport.rect.unwrap();
+        let at = egui::pos2(rect.left() + rect.width() * 0.4, rect.top() + rect.height() * 0.75);
+        assert_eq!(h.call("ui.click", json!({"x":at.x,"y":at.y,"button":"middle"}))["ok"], true);
+        h.frames(12);
+        assert!(editing(&h.app));
+        assert!(tx(&h.app).start.is_none());
+        let committed = h.app.session.doc.to_json();
+        replace(&mut h, "dialog:Text", "Uncommitted");
+        h.frames(2);
+        let checkpoint = tx(&h.app).start;
+        let camera = h.app.cam;
+        assert_eq!(h.call("ui.drag", json!({"x0":at.x,"y0":at.y,"x1":at.x+50.,"y1":at.y+30.,"button":"middle","steps":8}))["ok"], true);
+        h.frames(12);
+        assert_eq!(tx(&h.app).start, checkpoint);
+        assert_ne!(h.app.cam, camera, "middle drag must keep orbit working");
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.doc.to_json(), committed);
+    }
+
+    #[test]
+    fn text_repeat_refuses_foreign_sessions_and_changed_active_sketches() {
+        let (mut h, _, _) = setup();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Text", "Pending");
+        h.frames(2);
+        let mut dialog = h.app.dialog.take().unwrap();
+        let Kind::Text(k) = &mut dialog.kind else { panic!() };
+        let mut foreign = Harness::new();
+        foreign.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let before = foreign.app.session.doc.to_json();
+        assert!(apply(&mut foreign.app, k).is_err());
+        assert!(commands(&foreign.app, k).is_err());
+        assert_eq!(foreign.app.session.doc.to_json(), before);
+        // Keep the saved callback state outside the live app: a legitimate
+        // sketch.finish closes the live dialog as part of changing context.
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let before = h.app.session.doc.to_json();
+        let Kind::Text(k) = &mut dialog.kind else { panic!() };
+        assert!(apply(&mut h.app, k).is_err());
+        closed(&mut h.app, k, false);
+        assert_eq!(h.app.session.doc.to_json(), before, "stale Cancel cannot restore over a different active sketch");
+        let (mut h, _) = text_tool();
+        h.step(&json!({"click":{"sketch":[0,0]}})).unwrap();
+        h.frames(2);
+        repeat_text(&mut h);
+        assert_eq!(tx(&h.app).stage, Stage::PlacementReady);
+        let stale = h.app.dialog.take().unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let before = h.app.session.doc.to_json();
+        h.app.dialog = Some(stale);
+        assert!(place_next(&mut h.app, solidcraft_kernel::api::record::Vec2::new(20., 0.)).is_err());
+        assert_eq!(h.app.session.doc.to_json(), before, "stale placement must not create text in another sketch");
+    }
+    #[test]
+    fn direct_text_constructor_recalls_confirmation_without_overwriting_native_source() {
+        let (mut h, _, curve) = setup();
+        h.app.preferences.command_dialog_values.insert(
+            "sketch.edit_text".into(),
+            json!({"version":1,"confirmation":"apply","fields":{"text":"Stale text","font":"Stale font","height":"999 mm"}}),
+        );
+        let before = h.app.session.doc.to_json();
+        open(&mut h.app, &curve);
+        assert_eq!(tx(&h.app).text, "I");
+        assert_ne!(tx(&h.app).font, "Stale font");
+        h.frames(3);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+        assert!(editing(&h.app), "remembered Apply must retain the direct-open popup");
+        assert_eq!(h.app.session.doc.to_json(), before, "preferences cannot overwrite native source text/style or geometry");
     }
 }

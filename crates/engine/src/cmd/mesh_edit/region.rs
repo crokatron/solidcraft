@@ -54,18 +54,12 @@ impl Session {
         let src = source(self, id, args.body.as_deref())?;
         let triangles = members(&args, &src, id, 20.)?;
         let count = triangles.len();
-        let sample = count.min(4096);
-        let positions = src.mesh.positions.as_chunks::<3>().0;
-        let faces = src.mesh.triangles.as_chunks::<3>().0;
-        let overlay = (0..sample)
-            .map(|i| {
-                let index = i * (count - 1) / sample.saturating_sub(1).max(1);
-                faces[triangles[index] as usize].map(|vertex| {
-                    let [x, y, z] = positions[vertex as usize];
-                    apply_point(&src.frame, Vec3::new(x, y, z))
-                })
-            })
-            .collect();
+        let overlay =
+            solidcraft_kernel::scan_edit_geometry::region_preview(&src.mesh.positions, src.mesh.triangle_rows(), &src.frame, &triangles, 4096)
+                .map_err(|e| bad(id, e))?
+                .into_iter()
+                .map(|t| t.map(|p| Vec3::new(p[0], p[1], p[2])))
+                .collect();
         Ok((count, overlay))
     }
 }

@@ -90,7 +90,7 @@ pub fn face_sample(
     let normal = match b.faceuse(fu)?.orientation {
         OrientType::Same => normal,
         OrientType::Opposite => -normal,
-        _ => return Err(bad("face has unknown orientation")),
+        OrientType::Unknown => return Err(bad("face has unknown orientation")),
     };
     Ok(Sample {
         point: a(point),
@@ -191,7 +191,10 @@ pub fn align_axis(
         return Err(bad("frame must be orthonormal and right handed"));
     }
     let target = v(direction)?.unitize()? * if flip { -1. } else { 1. };
-    let from = axes[axis];
+    let from = *axes.get(axis).ok_or_else(|| bad("invalid frame axis"))?;
+    let reverse_axis = *axes
+        .get((axis + 1) % 3)
+        .ok_or_else(|| bad("invalid frame axis"))?;
     let c = from.dot(target).clamp(-1., 1.);
     let cross = from.cross(target);
     let s = cross.length();
@@ -200,16 +203,16 @@ pub fn align_axis(
             let k = cross / s;
             x * c + k.cross(x) * s + k * (k.dot(x) * (1. - c))
         } else if c < 0. {
-            let k = axes[(axis + 1) % 3];
+            let k = reverse_axis;
             k * (2. * k.dot(x)) - x
         } else {
             x
         }
     };
     let mut out = *frame;
-    for i in 0..3 {
-        let r = a(rotate(axes[i]));
-        out[i] = [r[0], r[1], r[2], 0.];
+    for (column, &axis) in out.iter_mut().zip(&axes) {
+        let r = a(rotate(axis));
+        *column = [r[0], r[1], r[2], 0.];
     }
     Ok(out)
 }

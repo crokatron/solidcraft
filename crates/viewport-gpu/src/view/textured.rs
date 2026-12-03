@@ -25,12 +25,13 @@ struct Resident {
     vertices: Batch,
     bind: wgpu::BindGroup,
 }
+#[derive(Clone)]
 struct Draw {
     mesh: Arc<Resident>,
     rows: [[f32; 4]; 3],
     instance: wgpu::Buffer,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Batches {
     pub sources: Vec<ScanPlacement>,
     resident: HashMap<usize, Arc<Resident>>,

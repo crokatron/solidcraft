@@ -55,11 +55,10 @@ pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, cmd: &str, opts: &mut Opti
             }
             enter |= ui_kit::hint_row(ui, "Station offsets", &mut opts.offsets, "Suggested, or e.g. 5 mm, 10 mm");
             enter |= ui_kit::expr_row(ui, "Profile tolerance", &mut opts.tolerance);
-            let close = ui
-                .checkbox(&mut opts.close_open, "Close open contours")
+            let close = crate::ui_kit::checkbox(ui, "Close open contours", &mut opts.close_open)
                 .on_hover_text("Add a straight closing edge between each open contour’s ends across missing scan data.");
             solidcraft_ui_registry::publish_handle("dialog:Close open contours", close.rect.center());
-            let r = ui.checkbox(&mut opts.hide, "Hide source scan for tracing");
+            let r = crate::ui_kit::checkbox(ui, "Hide source scan for tracing", &mut opts.hide);
             solidcraft_ui_registry::publish_handle("dialog:Hide source scan for tracing", r.rect.center());
         }
         _ => {}
@@ -71,13 +70,13 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, cmd: &str) -> Result<Vec<(Str
     let opts = &d.scan_copy;
     let mut args = if cmd == "pointcloud.copy_snippet" {
         let id = opts.cloud.ok_or("pick a visible source cloud")?;
-        let mut mask = d.facet_lasso.params(&id.to_string(), app.session.revision)?;
+        let mut mask = d.facet_lasso.params(&id.to_string(), &app.session)?;
         mask.as_object_mut().ok_or("invalid point selection")?.remove("body");
         mask["cloud"] = json!(id);
         mask
     } else {
         let body = mesh_lasso::body(&d.inputs).ok_or("pick the scan body")?;
-        if cmd == "mesh.copy_facet_cloud" { d.facet_lasso.params(body, app.session.revision)? } else { json!({"body":body}) }
+        if cmd == "mesh.copy_facet_cloud" { d.facet_lasso.params(body, &app.session)? } else { json!({"body":body}) }
     };
     if !opts.name.trim().is_empty() {
         args["name"] = json!(opts.name.trim());

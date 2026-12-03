@@ -1,12 +1,12 @@
 # Windows work-PC setup with MCP
 
-Build **our `crokatron/development` branch**, not the upstream download. SolidCraft and its geometry processing run locally; the AI assistant uses its online service and can receive tool responses/screenshots. This is an experimental development build; see [validation and limitations](../FORK_CHANGELOG.md). Personal scans, designs and settings are not included. Follow your workplace's software and data policies.
+Build **our `crokatron/update-0.54.1` branch**, not the upstream download. The older `crokatron/development` branch remains the preserved 0.40.1 version until the migration is qualified and merged. Check the [migration status](update-0.54.1.md) before using this candidate for work. SolidCraft and its geometry processing run locally; the AI assistant uses its online service and can receive tool responses/screenshots. This is an experimental development build; see [validation and limitations](../FORK_CHANGELOG.md). Personal scans, designs and settings are not included. Follow your workplace's software and data policies.
 
 ## Easiest: ask Codex to set it up
 
 Install/sign in to Codex desktop, open an empty local project folder and paste:
 
-> Set up https://github.com/crokatron/solidcraft on this Windows PC using crokatron/development. Follow docs/work-pc-setup.md and the repository instructions. Check prerequisites, build the app and matching CLI, configure solidcraft-work MCP against the visible app and verify it with read-only inspection. Preserve existing settings/documents, keep one SolidCraft window open, and report failures accurately. Build this branch rather than installing the upstream release.
+> Set up https://github.com/crokatron/solidcraft on this Windows PC using crokatron/update-0.54.1. Follow docs/work-pc-setup.md and the repository instructions. Check the migration status and prerequisites, build the app and matching CLI, configure solidcraft-work MCP against the visible app and verify it with read-only inspection. Preserve existing settings/documents, keep one SolidCraft window open, and report failures accurately. Build this branch rather than installing the upstream release.
 
 You may need to complete installer/admin prompts yourself. The manual steps below cover the same setup.
 
@@ -29,14 +29,14 @@ Run in PowerShell:
 $sourceRoot = Join-Path $env:USERPROFILE 'src'
 New-Item -ItemType Directory -Force -Path $sourceRoot | Out-Null
 Set-Location $sourceRoot
-git clone --branch crokatron/development https://github.com/crokatron/solidcraft.git solidcraft-work
+git clone --branch crokatron/update-0.54.1 https://github.com/crokatron/solidcraft.git solidcraft-work
 if ($LASTEXITCODE -ne 0) { throw 'Clone failed; stop and inspect the error.' }
 Set-Location (Join-Path $sourceRoot 'solidcraft-work')
 git branch --show-current
 git rev-parse --short HEAD
 ```
 
-The branch should be `crokatron/development`. This public clone needs no GitHub login. If the destination already exists, inspect it instead of deleting it. Prefer a short local path outside OneDrive/network folders.
+The branch should be `crokatron/update-0.54.1`. If Git reports that this branch does not exist, the candidate has not been published yet; do not silently substitute the older branch or an upstream binary. This public clone needs no GitHub login. If the destination already exists, inspect it instead of deleting it. Prefer a short local path outside OneDrive/network folders.
 
 ## 3. Build both executables
 
@@ -51,7 +51,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Build failed; do not use old binaries.' }
 & .\target\release\solidcraft-cli.exe --version
 ```
 
-These settings reduce compilation time/memory; reduce jobs if memory is tight. Outputs are `target\release\solidcraft.exe` and `solidcraft-cli.exe`. The version may still show the upstream base version `0.40.1`; the Git commit identifies our source. A successful build is not a complete test-suite pass.
+These settings reduce compilation time/memory; reduce jobs if memory is tight. Outputs are `target\release\solidcraft.exe` and `solidcraft-cli.exe`. The version identifies the upstream base of the checked-out branch; record `git rev-parse --short HEAD` alongside it to identify our changes. A successful build is not a complete test-suite pass.
 
 ## 4. Launch one visible window
 
@@ -60,10 +60,17 @@ Save work and close other SolidCraft windows before launching. From the reposito
 ```powershell
 $env:SOLIDCRAFT_SETTINGS_DIR = Join-Path $env:LOCALAPPDATA 'SolidCraftCrokatron'
 $env:SOLIDCRAFT_UPDATE_CHECK = '0'
-& .\target\release\solidcraft.exe --control 27919
+& .\target\release\solidcraft.exe --control 27919 --accept-file-opens
 ```
 
 Keep it open. This isolates preferences and disables upstream update checks. Use this same launch command each day. It may occupy the terminal while the app runs; use a second terminal below. Keep the build folder in place because MCP points to its CLI.
+
+To open another design in that window, use the same settings folder in the second terminal and pass just the file path. The first window owns the MCP port.
+
+```powershell
+$env:SOLIDCRAFT_SETTINGS_DIR = Join-Path $env:LOCALAPPDATA 'SolidCraftCrokatron'
+& .\target\release\solidcraft.exe 'C:\Designs\part.sc'
+```
 
 The explicit control port enables local agent access even if the preference is off. No public server or incoming network firewall rule is required. The CLI reads the app's launch token automatically; do not copy tokens between PCs.
 
@@ -77,7 +84,7 @@ In a second PowerShell window:
 
 ```powershell
 $cliPath = Join-Path $env:USERPROFILE 'src\solidcraft-work\target\release\solidcraft-cli.exe'
-codex mcp add solidcraft-work -- $cliPath mcp --connect 127.0.0.1:27919
+codex mcp add solidcraft-work -- $cliPath mcp --connect 127.0.0.1:27919 --all-tools
 codex mcp list
 ```
 
@@ -90,10 +97,12 @@ Back up and open `%USERPROFILE%\.codex\config.toml` (or the configuration in you
 ```toml
 [mcp_servers.solidcraft-work]
 command = 'C:\Users\YOUR_WINDOWS_USER\src\solidcraft-work\target\release\solidcraft-cli.exe'
-args = ['mcp', '--connect', '127.0.0.1:27919']
+args = ['mcp', '--connect', '127.0.0.1:27919', '--all-tools']
 startup_timeout_sec = 30
 tool_timeout_sec = 360
 ```
+
+`--all-tools` exposes the screenshot, version and desktop-session tools needed by this workflow. The current CLI otherwise advertises a smaller core tool set (`find_commands`, `call_command`, `inspect_design`, and related tools).
 
 Single quotes keep Windows backslashes literal. With A, you can add these timeout values to the existing table if needed; do not duplicate it. Restart Codex and start a new local chat after changing configuration. Keep SolidCraft open.
 
@@ -103,11 +112,21 @@ Codex launches this **stdio MCP server**. The address is the CLI-to-app connecti
 
 Ask Codex:
 
-> Use only solidcraft-work MCP. Inspect the current design and take a screenshot of the connected window. Tell me its document/body names. Do not create, edit, save or close anything.
+> Use only solidcraft-work MCP. Call version and confirm mode is app, then inspect_design and screenshot. Tell me the source commit and document/body names. Do not create, edit, save or close anything.
 
 Check that the screenshot/document match your window. A configured server appearing in a list alone does not prove the connection. Then use SolidCraft manually or ask the assistant to model through MCP.
 
 If MCP refuses a file outside its allowed folders, add `--allow-path` and the specific existing project directory to the server arguments. For example, append `'--allow-path', 'C:\CAD\MyProject'` inside the TOML `args` array, using your actual path. Do not grant a whole drive to fix one file error. See [file-access rules](mcp.md#which-files-the-agent-can-reach).
+
+## Running repository checks on Windows
+
+If a repository check invokes the Windows WSL `bash.exe` stub and reports that `/bin/bash` is missing, select Git for Windows Bash explicitly in the same PowerShell session:
+
+```powershell
+$env:SOLIDCRAFT_BASH = 'C:\Program Files\Git\bin\bash.exe'
+```
+
+Adjust that absolute path if Git is installed elsewhere, then rerun the check command that failed. The format-pending check still executes `scripts/test-format-pending.sh`; this setting selects its shell and skips no checks. Without the override, the tool continues to resolve `bash` normally.
 
 ## Updating later
 
@@ -115,7 +134,7 @@ Save work and close SolidCraft. Quit Codex if its MCP process holds the CLI exec
 
 ```powershell
 git status --short
-git pull --ff-only origin crokatron/development
+git pull --ff-only origin crokatron/update-0.54.1
 ```
 
 If you have local edits or the pull fails, preserve/resolve them before proceeding; do not reset them away. Repeat the build step and launch command, then restart Codex. Pulling source alone does not update the executable.
@@ -133,6 +152,7 @@ If you have local edits or the pull fails, preserve/resolve them before proceedi
 | No MCP tools | Check absolute path, TOML syntax and enabled state; restart Codex. Workplace policy may restrict MCP. |
 | Wrong document | Use `solidcraft-work`, not an older server/plugin; confirm one window and the matching port. |
 | Rebuild access denied | Save/close the app and stop its MCP client before rebuilding. |
-| Full CI reports Windows error 206 | The current snapshot's CI stopped at `cargo fmt --check` with a command-length error. Full validation is incomplete. |
+| `bash` reports missing `/bin/bash` or WSL | Set `SOLIDCRAFT_BASH` to Git for Windows Bash as described above; rerun the failed check. |
+| Windows error 206 during formatting | Keep the exact failure and use a short checkout path. A formatting failure does not establish whether tests passed; see this checkout's validation report. |
 
 These steps were checked against the current source/configuration documentation, not on a fresh work PC. Personal files/preferences must be transferred separately. The fork retains upstream licences; public modified binary distribution remains separate from this source setup. See [fork information](../FORK.md).

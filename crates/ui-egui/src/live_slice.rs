@@ -1,8 +1,8 @@
 //! Independent planar view of an imported scan or native point cloud.
 use crate::{SolveApp, ui_kit, viewport::Proj};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::{Sel, SliceGeometry};
+use solidcraft_kernel::api::record::Vec3;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, PartialEq)]
@@ -179,10 +179,10 @@ fn drawing(ui: &mut egui::Ui, s: &mut State) {
         s.trace.push([cx + f64::from(p.x - rect.center().x) / scale, cy - f64::from(p.y - rect.center().y) / scale]);
     }
     for w in s.trace.windows(2) {
-        painter.line_segment([to_pos(w[0][0], w[0][1]), to_pos(w[1][0], w[1][1])], egui::Stroke::new(2., egui::Color32::YELLOW));
+        painter.line_segment([to_pos(w[0][0], w[0][1]), to_pos(w[1][0], w[1][1])], egui::Stroke::new(2., solidcraft_theme::Tokens::get().sel_edge));
     }
     for p in &s.trace {
-        painter.circle_filled(to_pos(p[0], p[1]), 2.5, egui::Color32::YELLOW);
+        painter.circle_filled(to_pos(p[0], p[1]), 2.5, solidcraft_theme::Tokens::get().sel_edge);
     }
 }
 pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
@@ -211,7 +211,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
             let old = s.axis;
             ui.horizontal(|ui| {
                 for (i, name) in ["X", "Y", "Z"].into_iter().enumerate() {
-                    let r = ui.selectable_value(&mut s.axis, i, name);
+                    let r = crate::ui_kit::choice_value(ui, &mut s.axis, i, name);
                     solidcraft_ui_registry::publish_handle(&format!("slice:{name}"), r.rect.center());
                 }
             });
@@ -241,7 +241,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
             ui.horizontal(|ui| {
                 for (val, name) in [(false, "Solo"), (true, "Context")] {
-                    let r = ui.selectable_value(&mut s.context, val, name);
+                    let r = crate::ui_kit::choice_value(ui, &mut s.context, val, name);
                     solidcraft_ui_registry::publish_handle(&format!("slice:{name}"), r.rect.center());
                 }
             });
@@ -267,10 +267,10 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     if button(ui, "Fit Cloud Outline") {
                         action = Some("fit");
                     }
-                    let toggle = ui.checkbox(&mut s.tracing, "Trace in slice view");
+                    let toggle = crate::ui_kit::checkbox(ui, "Trace in slice view", &mut s.tracing);
                     solidcraft_ui_registry::publish_handle("slice:trace", toggle.rect.center());
                     if s.tracing {
-                        let toggle = ui.checkbox(&mut s.closed, "Close trace");
+                        let toggle = crate::ui_kit::checkbox(ui, "Close trace", &mut s.closed);
                         solidcraft_ui_registry::publish_handle("slice:close_trace", toggle.rect.center());
                         if button(ui, "Undo Trace Point") {
                             s.trace.pop();

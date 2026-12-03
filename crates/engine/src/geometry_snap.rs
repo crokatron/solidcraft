@@ -2,8 +2,8 @@
 use crate::{EngineError, Result, Session};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use solidcore_record::brep::Curve;
 use solidcraft_doc::Mat;
+use solidcraft_kernel::api::record::brep::Curve;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum GeometryKind {
@@ -103,7 +103,7 @@ impl Session {
                 let i = pick.index.ok_or_else(|| err("Select an exact face"))?;
                 let face = record.faces.get(i).ok_or_else(|| err("Selected face is no longer available"))?;
                 if mode == SnapMode::Center {
-                    use solidcore_record::brep::Surface;
+                    use solidcraft_kernel::api::record::brep::Surface;
                     let (frame, label) = match &face.surface {
                         Surface::Cylinder { frame, .. } => (frame, "Cylinder face center"),
                         Surface::Cone { frame, .. } => (frame, "Cone face center"),
@@ -161,7 +161,7 @@ impl Session {
             line.map(|p| match transform {
                 None => p,
                 Some(m) => {
-                    let p = solidcraft_doc::apply_point(m, solidcore_record::Vec3::new(p[0], p[1], p[2]));
+                    let p = solidcraft_doc::apply_point(m, solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]));
                     [p.x, p.y, p.z]
                 }
             })

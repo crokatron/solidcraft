@@ -8,8 +8,8 @@ use crate::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_doc::{FeatureKind, PlaneRef, apply_point};
+use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 use solidcraft_sketch::{CurveKind, Sketch};
 use std::collections::HashSet;
 
@@ -101,9 +101,9 @@ impl Session {
             let Some(p) = point(i) else {
                 continue;
             };
-            for j in 0..3 {
-                g.bounds[0][j] = g.bounds[0][j].min(p[j]);
-                g.bounds[1][j] = g.bounds[1][j].max(p[j]);
+            for (j, &coordinate) in p.iter().enumerate() {
+                g.bounds[0][j] = g.bounds[0][j].min(coordinate);
+                g.bounds[1][j] = g.bounds[1][j].max(coordinate);
             }
         }
         if !g.bounds[0][axis].is_finite() {

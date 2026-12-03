@@ -6,11 +6,11 @@ use crate::{Result, Session, params::bad};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-#[cfg(test)]
-use solidcore_record::Vec3;
 use solidcraft_doc::MeshData;
 #[cfg(test)]
 use solidcraft_geom::prelude::*;
+#[cfg(test)]
+use solidcraft_kernel::api::record::Vec3;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

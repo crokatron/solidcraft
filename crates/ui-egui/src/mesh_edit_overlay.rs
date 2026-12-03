@@ -3,8 +3,8 @@ use crate::SolveApp;
 use crate::dialogs::Kind;
 use crate::viewport::{Hit, Proj};
 use egui::{Painter, Stroke};
-use solidcore_record::Vec3;
 use solidcraft_engine::{Sel, doc::apply_point, geom::prelude::*};
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_theme::Tokens;
 use std::sync::{Arc, Mutex};
 
@@ -58,7 +58,7 @@ pub(crate) fn region_controls(
     if !(0.0..=180.0).contains(&a) {
         return;
     }
-    let response = ui.button("Preview Region");
+    let response = crate::ui_kit::button(ui, "Preview Region", crate::ui_kit::Button::Normal);
     solidcraft_ui_registry::publish_handle("dialog:Preview Region", response.rect.center());
     if !response.clicked() {
         return;
@@ -144,7 +144,7 @@ pub(crate) fn paint(app: &SolveApp, painter: &Painter, proj: &Proj) {
         let index = app.viewport.pick_index.of(&mesh);
         // Wait for the background spatial index on a large scan. A cosmetic overlay should
         // never send a second linear ray through millions of triangles on the UI thread.
-        if index.is_none() && mesh.triangles.len() > 1024 {
+        if index.is_none() && mesh.triangle_count() > 1024 {
             return None;
         }
         let screen = proj.to_screen(point)?;
@@ -154,7 +154,7 @@ pub(crate) fn paint(app: &SolveApp, painter: &Painter, proj: &Proj) {
         if (o + d * distance).dist(point) > 1e-4 * (1. + distance.abs().sqrt()) {
             return None;
         }
-        let local = mesh.tri(mesh.triangles.get(i)?)?;
+        let local = mesh.tri(mesh.triangle_indices().get(i)?)?;
         let world = local.map(|p| apply_point(&place, p));
         let [a, b, c] = world.map(|p| proj.to_screen(p));
         let projected = [a?, b?, c?];

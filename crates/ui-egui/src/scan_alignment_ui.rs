@@ -2,6 +2,7 @@
 use crate::{selection::SelInput, viewport::Proj};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
+use solidcraft_kernel::manipulation_geometry as mg;
 
 pub(crate) fn point_labels(cmd: &str) -> Option<&'static [&'static str]> {
     match cmd {
@@ -62,21 +63,27 @@ pub(crate) fn paint(cmd: &str, inputs: &[SelInput], painter: &egui::Painter, pro
             continue;
         };
         let color = if cmd == "mesh.align_landmarks" && i % 2 == 1 {
-            egui::Color32::from_rgb(100, 212, 255)
+            solidcraft_theme::Tokens::get().construction_geom
         } else {
             solidcraft_theme::Tokens::get().sel_edge
         };
         painter.circle_filled(at, 4., color);
-        painter.circle_stroke(at, 4., egui::Stroke::new(1., egui::Color32::BLACK));
-        painter.text(at + egui::vec2(7., -5.), egui::Align2::LEFT_BOTTOM, input.label, egui::FontId::proportional(13.), color);
+        painter.circle_stroke(at, 4., egui::Stroke::new(1., solidcraft_theme::Tokens::get().sel_edge_rim));
+        painter.text(
+            at + egui::vec2(7., -5.),
+            egui::Align2::LEFT_BOTTOM,
+            input.label,
+            egui::FontId::proportional(solidcraft_theme::Tokens::get().font_label),
+            color,
+        );
     }
 }
 use crate::{
     SolveApp,
     dialogs::{Dialog, Kind},
 };
-use solidcore_record::Vec3;
-use solidcraft_engine::{Session, geom::prelude::*};
+use solidcraft_engine::Session;
+use solidcraft_kernel::api::record::Vec3;
 
 fn set_plane(s: &Session, inputs: &mut [SelInput], extra: &mut serde_json::Map<String, Value>, plane: u64) {
     extra.insert("alignment_plane".into(), json!(plane));
@@ -138,13 +145,13 @@ pub(crate) fn plane_rows(
     crate::ui_kit::row(ui, "Target plane", |ui| {
         ui.horizontal(|ui| {
             for (i, label) in ["XY", "XZ", "YZ"].iter().enumerate() {
-                let r = ui.selectable_value(target, i, *label);
+                let r = crate::ui_kit::choice_value(ui, target, i, *label);
                 solidcraft_ui_registry::publish_handle(&format!("alignment:{label}"), r.rect.center());
             }
         });
     });
     let mut flip = *side != 0;
-    let r = ui.checkbox(&mut flip, "Flip normal");
+    let r = crate::ui_kit::checkbox(ui, "Flip normal", &mut flip);
     *side = usize::from(flip);
     solidcraft_ui_registry::publish_handle("alignment:Flip normal", r.rect.center());
     let mut enter = crate::ui_kit::expr_row(ui, "In-plane angle", angle);
@@ -199,40 +206,37 @@ struct Dial {
 impl Dial {
     fn projected(proj: &Proj, c: Vec3, n: Vec3, r: f64) -> Option<Self> {
         let center = proj.to_screen(c)?;
-        let u = n.any_perp();
-        let mut x = proj.to_screen(c + u * r)? - center;
-        let mut y = proj.to_screen(c + n.cross(u) * r)? - center;
-        let det = x.x * y.y - x.y * y.x;
-        let sign = if det < 0. { -1. } else { 1. };
-        let major = x.length().max(y.length());
-        if major < 4. {
-            return None;
-        }
-        if det.abs() / major < 13. {
-            if x.length() >= y.length() {
-                let a = x.normalized();
-                y = a * y.dot(a) + egui::vec2(-a.y, a.x) * (13. * sign);
-            } else {
-                let b = y.normalized();
-                x = b * x.dot(b) + egui::vec2(b.y, -b.x) * (13. * sign);
-            }
-        }
+        let [u, v] = mg::circle_axes([n.x, n.y, n.z]).map(Vec3::from);
+        let x = proj.to_screen(c + u * r)? - center;
+        let y = proj.to_screen(c + v * r)? - center;
+        let [x, y] = mg::usable_dial_basis([f64::from(x.x), f64::from(x.y)], [f64::from(y.x), f64::from(y.y)])?;
+        let (x, y) = (egui::vec2(x[0] as f32, x[1] as f32), egui::vec2(y[0] as f32, y[1] as f32));
         Some(Self { center, x, y })
     }
     fn point(&self, angle: f64) -> egui::Pos2 {
-        self.center + self.x * angle.cos() as f32 + self.y * angle.sin() as f32
+        let p = mg::dial_point(
+            [f64::from(self.center.x), f64::from(self.center.y)],
+            [f64::from(self.x.x), f64::from(self.x.y)],
+            [f64::from(self.y.x), f64::from(self.y.y)],
+            angle,
+        );
+        egui::pos2(p[0] as f32, p[1] as f32)
     }
-    fn angle(&self, p: egui::Pos2) -> f64 {
-        let v = p - self.center;
-        let det = self.x.x * self.y.y - self.x.y * self.y.x;
-        let x = (v.x * self.y.y - v.y * self.y.x) / det;
-        let y = (self.x.x * v.y - self.x.y * v.x) / det;
-        f64::from(y.atan2(x))
+    fn parameter(&self, p: egui::Pos2) -> f64 {
+        mg::dial_angle(
+            [f64::from(self.center.x), f64::from(self.center.y)],
+            [f64::from(self.x.x), f64::from(self.x.y)],
+            [f64::from(self.y.x), f64::from(self.y.y)],
+            [f64::from(p.x), f64::from(p.y)],
+        )
     }
     fn hit(&self, p: egui::Pos2) -> bool {
-        // Angle inversion is sensitive to pixel offsets near an edge-on ellipse.
-        // Put the pick tolerance in pixels instead of normalized ellipse radii.
-        (0..=72).any(|i| self.point(std::f64::consts::TAU * f64::from(i) / 72.).distance(p) <= 10.)
+        mg::dial_hit(
+            [f64::from(self.center.x), f64::from(self.center.y)],
+            [f64::from(self.x.x), f64::from(self.x.y)],
+            [f64::from(self.y.x), f64::from(self.y.y)],
+            [f64::from(p.x), f64::from(p.y)],
+        )
     }
 }
 pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: egui::Pos2) -> bool {
@@ -258,7 +262,7 @@ pub(crate) fn draw_ring(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui, paint
         painter.arrow(dial.center, z - dial.center, stroke);
     }
     let knob = dial.point(a);
-    painter.circle(knob, 6., stroke.color, egui::Stroke::new(1.5, egui::Color32::WHITE));
+    painter.circle(knob, 6., stroke.color, egui::Stroke::new(1.5, solidcraft_theme::Tokens::get().figure_white));
     solidcraft_ui_registry::publish_handle("alignment:ring", knob);
     for deg in [0, 30, 45, 60, 90, 120, 180, 270] {
         solidcraft_ui_registry::publish_handle(&format!("alignment:ring:{deg}"), dial.point(f64::from(deg).to_radians()));
@@ -286,9 +290,9 @@ pub(crate) fn draw_ring(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui, paint
             _ => None,
         })
     });
-    let cursor = dial.angle(release.unwrap_or(p));
-    let (last, angle) = stored.unwrap_or_else(|| (dial.angle(ui.input(|i| i.pointer.press_origin()).unwrap_or(p)), a));
-    let delta = (cursor - last + std::f64::consts::PI).rem_euclid(full) - std::f64::consts::PI;
+    let cursor = dial.parameter(release.unwrap_or(p));
+    let (last, angle) = stored.unwrap_or_else(|| (dial.parameter(ui.input(|i| i.pointer.press_origin()).unwrap_or(p)), a));
+    let delta = mg::dial_delta(cursor, last);
     let angle = angle + delta;
     let mut degrees = angle.to_degrees();
     if ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift) {
@@ -350,13 +354,13 @@ pub(crate) fn symmetry_rows(
     let mut enter = false;
     if *mode == 0 {
         for (i, label) in ["ui.scan_align.origin_x", "ui.scan_align.origin_y", "ui.scan_align.origin_z"].iter().enumerate() {
-            enter |= crate::ui_kit::expr_row(ui, tr(label), &mut origin[i]);
+            enter |= crate::ui_kit::expr_row(ui, tr(*label), &mut origin[i]);
         }
         let mut normal: [String; 3] = std::array::from_fn(|i| {
             extra.get("symmetry_normal").and_then(|v| v.get(i)).and_then(Value::as_str).unwrap_or(if i == 0 { "1" } else { "0" }).into()
         });
         for (i, label) in ["ui.scan_align.normal_x", "ui.scan_align.normal_y", "ui.scan_align.normal_z"].iter().enumerate() {
-            enter |= crate::ui_kit::expr_row(ui, tr(label), &mut normal[i]);
+            enter |= crate::ui_kit::expr_row(ui, tr(*label), &mut normal[i]);
         }
         extra.insert("symmetry_normal".into(), json!(normal));
     } else {
@@ -401,9 +405,7 @@ pub(crate) fn symmetry_params(app: &SolveApp, d: &Dialog) -> Result<Value, Strin
     Ok(json!({"body":body,"origin":origin,"normal":normal}))
 }
 fn segment_distance(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
-    let v = b - a;
-    let t = ((p - a).dot(v) / v.length_sq().max(1e-8)).clamp(0., 1.);
-    p.distance(a + v * t)
+    mg::screen_segment_distance([f64::from(p.x), f64::from(p.y)], [f64::from(a.x), f64::from(a.y)], [f64::from(b.x), f64::from(b.y)]) as f32
 }
 fn translation_handles(app: &SolveApp, d: &Dialog, proj: &Proj) -> Vec<(usize, egui::Pos2, egui::Pos2, f64)> {
     let Some((c, _, r, _)) = ring(app, d, proj) else { return vec![] };
@@ -429,26 +431,31 @@ fn draw_translation(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui, painter: 
     for (axis, a, b, world_length) in translation_handles(app, d, proj) {
         let stroke = egui::Stroke::new(2.5, solidcraft_theme::Tokens::get().manipulator);
         painter.arrow(a, b - a, stroke);
-        painter.text(b, egui::Align2::LEFT_BOTTOM, if axis == 0 { "U" } else { "V" }, egui::FontId::proportional(13.), stroke.color);
+        painter.text(
+            b,
+            egui::Align2::LEFT_BOTTOM,
+            if axis == 0 { "U" } else { "V" },
+            egui::FontId::proportional(solidcraft_theme::Tokens::get().font_label),
+            stroke.color,
+        );
         solidcraft_ui_registry::publish_handle(if axis == 0 { "alignment:translate_u" } else { "alignment:translate_v" }, a + (b - a) * 0.65);
         let over = ui.clip_rect().intersect(proj.rect).contains(p)
             && ui.ctx().layer_id_at(p) == Some(ui.layer_id())
             && segment_distance(p, a, b) < 9.
-            && p.distance(a) > 12.;
+            && mg::screen_distance([f64::from(p.x), f64::from(p.y)], [f64::from(a.x), f64::from(a.y)]) > 12.;
         if over && state.is_none() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             let response = ui.interact(egui::Rect::from_center_size(p, egui::vec2(20., 20.)), id.with(axis), egui::Sense::drag());
-            if response.drag_started() {
-                if let Kind::MeshEdit { delta, .. } = &d.kind
-                    && let Ok(values) = offset(&app.session, delta)
-                {
-                    state = Some((axis, ui.input(|i| i.pointer.press_origin()).unwrap_or(p), b - a, world_length, values[axis]));
-                }
+            if response.drag_started()
+                && let Kind::MeshEdit { delta, .. } = &d.kind
+                && let Ok(values) = offset(&app.session, delta)
+            {
+                state = Some((axis, ui.input(|i| i.pointer.press_origin()).unwrap_or(p), b - a, world_length, values[axis]));
             }
         }
     }
     if let Some((axis, start, screen, world, initial)) = state {
-        let distance = f64::from((p - start).dot(screen) / screen.length_sq().max(1e-8)) * world;
+        let distance = mg::axis_drag([f64::from((p - start).x), f64::from((p - start).y)], [f64::from(screen.x), f64::from(screen.y)], world);
         if let Kind::MeshEdit { delta, .. } = &mut d.kind {
             delta[axis] = format!("{} mm", initial + distance);
         }

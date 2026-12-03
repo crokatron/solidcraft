@@ -13,13 +13,13 @@ pub(crate) fn export(bodies: &[&solidcraft_doc::ModelBody], mtl_name: &str, qual
         let mesh = if b.mesh_appearance.is_some() { b.mesh().as_ref().clone() } else { crate::export_mesh_at(&b.body, quality)? };
         let appearance = b.mesh_appearance.as_deref();
         if let Some(a) = appearance {
-            a.validate(mesh.triangles.len()).map_err(IoError::Invalid)?;
+            a.validate(mesh.triangle_count()).map_err(IoError::Invalid)?;
         }
         let name: String = b.name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
         let _ = writeln!(obj, "o {name}");
         let colored = appearance.is_some_and(|a| !a.corner_colors.is_empty());
         if colored {
-            for (fi, t) in mesh.triangles.iter().enumerate() {
+            for (fi, t) in mesh.triangle_indices().iter().enumerate() {
                 let colors = appearance.and_then(|a| a.corner_colors.get(fi)).ok_or_else(|| IoError::Invalid("missing scan colours".into()))?;
                 for (i, c) in t.iter().zip(colors) {
                     let p = mesh.positions.get(*i as usize).ok_or_else(|| IoError::Invalid("mesh index out of bounds".into()))?;
@@ -53,7 +53,7 @@ pub(crate) fn export(bodies: &[&solidcraft_doc::ModelBody], mtl_name: &str, qual
         let fallback = b.body.color().unwrap_or([1.; 3]);
         let _ = writeln!(mtl, "newmtl body_{body_index}\nKd {} {} {}", fallback[0], fallback[1], fallback[2]);
         let mut previous = None;
-        for (fi, t) in mesh.triangles.iter().enumerate() {
+        for (fi, t) in mesh.triangle_indices().iter().enumerate() {
             let material = appearance.and_then(|a| a.triangle_materials.get(fi).copied().or_else(|| (!a.materials.is_empty()).then_some(0)));
             if fi == 0 || material != previous {
                 if let Some(mi) = material {
@@ -71,10 +71,10 @@ pub(crate) fn export(bodies: &[&solidcraft_doc::ModelBody], mtl_name: &str, qual
                 let _ = writeln!(obj, "f {} {} {}", ids[0], ids[1], ids[2]);
             }
         }
-        vbase += if colored { mesh.triangles.len() * 3 } else { mesh.positions.len() };
+        vbase += if colored { mesh.triangle_count() * 3 } else { mesh.positions.len() };
         if uv {
-            uvbase += mesh.triangles.len() * 3;
+            uvbase += mesh.triangle_count() * 3;
         }
     }
-    Ok(ObjFiles { obj, mtl, assets })
+    Ok(ObjFiles { obj, mtl, assets, warnings: Vec::new() })
 }

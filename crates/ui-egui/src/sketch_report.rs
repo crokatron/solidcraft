@@ -78,7 +78,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let title = solidcraft_ui_text::tr_label("Sketch Report");
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_sketch_report"), "inspect", title)
         .fields()
-        .actions("", solidcraft_ui_text::tr("ui.close"), None)
+        .actions("", tr!("ui.close"), None)
         .show(ctx, true, |ui| match &r.result {
             Err(e) => {
                 ui_kit::text(ui, e, ui_kit::Text::Error("error"));
@@ -128,6 +128,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     }
                     if let Some(relations) = v["wire_constraints"].as_array() {
                         for relation in relations {
+                            let relation = crate::spatial_dimensions::relation_value(relation.clone());
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(format!(
                                     "{} · {} · {}:{} / {}:{}",
@@ -142,13 +143,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                     if let Some(value) = relation["value"].as_f64() {
                                         let angle = relation["kind"] == "angle";
                                         ui.label(format!("{:.3} {}", if angle { value.to_degrees() } else { value }, if angle { "°" } else { "mm" }));
-                                        let edit = ui.button(solidcraft_ui_text::tr("ui.dim3.edit"));
+                                        let edit = crate::ui_kit::button(ui, solidcraft_ui_text::tr("ui.dim3.edit"), crate::ui_kit::Button::Normal);
                                         solidcraft_ui_registry::publish_handle(&format!("spatial_constraint:edit:{id}"), edit.rect.center());
                                         if edit.clicked() {
                                             edit_spatial = Some(id.to_owned());
                                         }
                                     }
-                                    let response = ui.button(solidcraft_ui_text::tr_label("Remove"));
+                                    let response = crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Remove"), crate::ui_kit::Button::Normal);
                                     solidcraft_ui_registry::publish_handle(&format!("spatial_constraint:remove:{id}"), response.rect.center());
                                     if response.clicked() {
                                         remove_spatial = Some(id.to_owned());
@@ -164,10 +165,17 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 } else if !curves.is_empty() || !points.is_empty() {
                     let heading = format!("{} ({})", solidcraft_ui_text::tr_label("Not fully constrained"), curves.len() + points.len());
                     ui_kit::section(ui, "sc_sketch_report_loose", &heading, true, |ui| {
-                        egui::ScrollArea::vertical().max_height(ui_kit::row_height() * LIST_ROWS).show(ui, |ui| {
+                        let columns = [
+                            ui_kit::Column::new(tr!("report.type"), 1.0).flex(),
+                            ui_kit::Column::new(solidcraft_ui_text::tr_label("Name"), 2.0).flex(),
+                        ];
+                        ui_kit::report_list(ui, "sketch_loose", ui_kit::table_row_height() * LIST_ROWS, &columns, "", |ui, table| {
                             for (label, ids) in [("Curve", &curves), ("Point", &points)] {
                                 for id in ids {
-                                    ui_kit::row(ui, solidcraft_ui_text::tr_label(label), |ui| ui_kit::text(ui, id, ui_kit::Text::Cell));
+                                    table.row(ui, &format!("{label}:{id}"), false, |row| {
+                                        row.cell(|ui| ui_kit::text(ui, solidcraft_ui_text::tr_label(label), ui_kit::Text::Cell));
+                                        row.cell(|ui| ui_kit::text(ui, id, ui_kit::Text::Cell));
+                                    });
                                 }
                             }
                         });
@@ -218,6 +226,10 @@ mod tests {
         h.frames(2);
         let v = h.app.sketch_report.as_ref().unwrap().result.as_ref().unwrap();
         assert_eq!(v["curves"].as_array().map(Vec::len), Some(2), "the report follows edits");
+        let loose = super::loose(v, "curves");
+        for id in loose {
+            assert!(crate::scenario::rect_of(&format!("dialog:table:sketch_loose:Curve:{id}")).is_some(), "the live report keeps every free curve");
+        }
         // Closing it changes nothing in the design.
         let undo = h.app.session.undo.len();
         h.frames(4);

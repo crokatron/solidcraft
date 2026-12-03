@@ -29,8 +29,18 @@ pub struct MatchSurfaceParams {
     #[serde(deserialize_with = "target")]
     pub target: String,
     pub edges: MatchEdges,
-    /// How closely the seam follows the target: `g1` (tangent), `g2` (curvature, the default) or
-    /// `g3`, in any case.
+    /// An optional source boundary edge point for bounded matching; empty uses legacy matching.
+    /// With one source edge, the target must also have exactly one edge point.
+    #[serde(default)]
+    pub source_edges: Option<MatchSourceEdges>,
+    /// Cross-boundary tangent scale, greater than zero and at most 100 (default 1).
+    #[serde(default)]
+    pub cross_scale: Option<MatchCrossScale>,
+    /// Reverse the target boundary orientation for bounded matching (default true).
+    #[serde(default)]
+    pub reverse_target: Option<bool>,
+    /// How closely the seam follows the target: `g0` to `g2` for bounded matching,
+    /// `g1` (tangent), `g2` (curvature, the default) or `g3` for legacy matching, in any case.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "MatchOrder")]
     pub order: Option<MatchOrder>,
@@ -134,7 +144,61 @@ impl JsonSchema for MatchEdges {
     }
 }
 
-/// A match's continuity, as `params::continuity` reads it for a match (g1 to g3), with its messages.
+/// Zero or one source boundary edge point; multiple source edges are unsupported.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatchSourceEdges(pub Vec<Vec3>);
+
+impl<'de> Deserialize<'de> for MatchSourceEdges {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d)?
+            .as_array()
+            .and_then(|a| points(a))
+            .filter(|edges| edges.len() <= 1)
+            .map(MatchSourceEdges)
+            .ok_or_else(|| D::Error::custom(whole("Bounded matching needs one source boundary edge and one fixed neighbour edge.")))
+    }
+}
+
+impl JsonSchema for MatchSourceEdges {
+    fn schema_name() -> Cow<'static, str> {
+        "MatchSourceEdges".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let point = generator.subschema_for::<Point3>();
+        json_schema!({"type":"array", "items":point, "maxItems":1})
+    }
+}
+
+/// A finite positive cross-boundary tangent scale, capped to bound surface displacement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MatchCrossScale(pub f64);
+
+impl<'de> Deserialize<'de> for MatchCrossScale {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d)?
+            .as_f64()
+            .filter(|value| value.is_finite() && *value > 0. && *value <= 100.)
+            .map(MatchCrossScale)
+            .ok_or_else(|| D::Error::custom(whole("Cross-boundary scale must be positive and at most 100.")))
+    }
+}
+
+impl JsonSchema for MatchCrossScale {
+    fn schema_name() -> Cow<'static, str> {
+        "MatchCrossScale".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"type":"number", "exclusiveMinimum":0, "maximum":100})
+    }
+}
+
+/// A match's continuity: bounded G0 to G2, or legacy G1 to G3, with the handler's messages.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MatchOrder(pub Continuity);
 

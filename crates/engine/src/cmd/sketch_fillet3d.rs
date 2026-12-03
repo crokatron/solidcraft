@@ -6,9 +6,9 @@ use crate::{
     schema::sketch_3d::Curves3dResult,
 };
 use serde_json::Value;
-use solidcore_record::{Plane, Vec3};
 use solidcraft_doc::{Mat, apply_point, mat_inverse};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Plane, Vec3};
 use solidcraft_sketch::{CurveKind, Sketch, WireSpace};
 
 const CMD: &str = "sketch.fillet3d";
@@ -45,46 +45,9 @@ struct Round {
     arc: [Vec3; 3],
 }
 fn construct(a: [Vec3; 2], b: [Vec3; 2], radius: f64) -> Result<Round> {
-    let unit = |p: [Vec3; 2]| (p[1] - p[0]).normalized().ok_or_else(|| bad(CMD, "zero length line"));
-    let (x, y) = (unit(a)?, unit(b)?);
-    let n = x.cross(y);
-    let n2 = n.len2();
-    if n2 < 1e-16 {
-        return Err(bad(CMD, "parallel or collinear lines have no fillet corner"));
-    }
-    let between = b[0] - a[0];
-    let pa = a[0] + x * (between.cross(y).dot(n) / n2);
-    let pb = b[0] + y * (between.cross(x).dot(n) / n2);
-    let tol = 1e-8 + 1e-10 * a[0].dist(a[1]).max(b[0].dist(b[1]));
-    if pa.dist(pb) > tol {
-        return Err(bad(CMD, "skew lines do not meet in a common plane"));
-    }
-    let corner = pa.lerp(pb, 0.5);
-    // Keep the end farther from the virtual intersection. A tied interior intersection
-    // has no unique corner; picking a joined pair disambiguates it.
-    let near = |p: [Vec3; 2]| -> Result<usize> {
-        let d = [p[0].dist(corner), p[1].dist(corner)];
-        if (d[0] - d[1]).abs() <= tol {
-            return Err(bad(CMD, "the crossing has two equally near ends; split the lines at the intended corner first"));
-        }
-        Ok(usize::from(d[1] < d[0]))
-    };
-    let cut = [near(a)?, near(b)?];
-    let far = [a[1 - cut[0]], b[1 - cut[1]]];
-    let u = (far[0] - corner).normalized().ok_or_else(|| bad(CMD, "degenerate corner"))?;
-    let v = (far[1] - corner).normalized().ok_or_else(|| bad(CMD, "degenerate corner"))?;
-    let half = 0.5 * u.cross(v).len().atan2(u.dot(v));
-    let bis = (u + v).normalized().ok_or_else(|| bad(CMD, "straight corner"))?;
-    let setback = radius / half.tan();
-    for (j, seg) in [a, b].iter().enumerate() {
-        let d = [u, v][j];
-        let least = (seg[cut[j]] - corner).dot(d);
-        if setback < least - tol || setback >= far[j].dist(corner) - tol {
-            return Err(bad(CMD, "radius does not fit the lengths of both line segments"));
-        }
-    }
-    let mid = corner + bis * (radius * (half.cos() * half.cos()) / (half.sin() * (1. + half.sin())));
-    Ok(Round { cut, arc: [corner + u * setback, mid, corner + v * setback] })
+    let coords = |p: Vec3| [p.x, p.y, p.z];
+    let round = solidcraft_kernel::scan_edit_geometry::fillet(a.map(coords), b.map(coords), radius).map_err(|e| bad(CMD, e))?;
+    Ok(Round { cut: round.cut, arc: round.arc.map(|p| Vec3::new(p[0], p[1], p[2])) })
 }
 fn trim(sk: &mut Sketch, line: &Line, cut: usize, touch: Vec3, plane: &Plane, world: &Mat) -> Result<()> {
     match line.source {
@@ -124,7 +87,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let inverse = inverse_owner_frame(s, p, CMD)?;
     let world = mat_inverse(&inverse).ok_or_else(|| bad(CMD, "singular sketch placement"))?;
     let expr = req_expr(CMD, p, "radius")?;
-    let ((arc, expected), info) = edit(s, p, CMD, false, |sk, doc| {
+    let ((arc, expected, constraints), info) = edit(s, p, CMD, false, |sk, doc| {
         needs_3d(sk, CMD)?;
         let r = doc.eval(&expr, solidcraft_doc::expr::Kind::Length).map_err(|e| bad(CMD, e.to_string()))?;
         if !(1e-9..1e8).contains(&r) {
@@ -136,10 +99,10 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         // Rounding replaces the coincidence at this corner with two tangent arc ends.
         // Other relations stay in place and must still be satisfiable after the trim.
         if let (Source::Wire(ai, _), Source::Wire(bi, _)) = (&a.source, &b.source) {
-            let pa = solidcraft_sketch::wire_constraints::WirePoint { wire: sk.wires[*ai].id.clone(), index: round.cut[0] };
-            let pb = solidcraft_sketch::wire_constraints::WirePoint { wire: sk.wires[*bi].id.clone(), index: round.cut[1] };
+            let pa = solidcraft_sketch::WirePoint { wire: sk.wires[*ai].id.clone(), index: round.cut[0] };
+            let pb = solidcraft_sketch::WirePoint { wire: sk.wires[*bi].id.clone(), index: round.cut[1] };
             sk.wire_constraints.retain(|c| {
-                !(c.kind == solidcraft_sketch::wire_constraints::Relation::Coincident && ((c.a == pa && c.b == pb) || (c.a == pb && c.b == pa)))
+                !matches!(&c.kind, solidcraft_sketch::WireConstraintKind::Coincident { a, b } if (a == &pa && b == &pb) || (a == &pb && b == &pa))
             });
         }
         trim(sk, &a, round.cut[0], round.arc[0], &plane, &world)?;
@@ -149,16 +112,21 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let w = matches!((&a.source, &b.source), (Source::Wire(_, WireSpace::World), Source::Wire(_, WireSpace::World)));
         let points = if w { round.arc.map(|p| apply_point(&world, p)) } else { round.arc };
         let arc = sk.add_drawn_arc_in(&points, if w { WireSpace::World } else { WireSpace::Component })?;
+        let mut constraints = Vec::new();
         for (operand, end) in [(&a, 0), (&b, 2)] {
             if let Source::Wire(index, space) = operand.source {
                 if space != if w { WireSpace::World } else { WireSpace::Component } {
                     continue;
                 }
                 let reference = sk.wires[index].id.clone();
-                sk.add_wire_constraint(solidcraft_sketch::wire_constraints::Relation::Tangent, &reference, &format!("{arc}:{end}"))?;
+                constraints.push(sk.add_spatial_relation(
+                    solidcraft_sketch::wire_constraints::Relation::Tangent,
+                    &reference,
+                    &format!("{arc}:{end}"),
+                )?);
             }
         }
-        Ok((arc, expected))
+        Ok((arc, expected, constraints))
     })?;
     // A planar operand may have a driving length or other solver constraints. Never leave
     // a nominal fillet whose line shifted away from the requested tangency during solve.
@@ -170,5 +138,5 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(CMD, "a sketch constraint prevents trimming this line tangentially"));
         }
     }
-    reply(CMD, Curves3dResult { curves: vec![arc], sketch: info, param_warnings: Vec::new() })
+    reply(CMD, Curves3dResult { curves: vec![arc], constraints, created: None, sketch: info, param_warnings: Vec::new() })
 }

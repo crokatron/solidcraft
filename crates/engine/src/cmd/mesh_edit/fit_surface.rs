@@ -17,6 +17,7 @@ pub(super) struct Args {
     pub angle: Option<f64>,
     /// Inclusive, sorted source facet ranges, from a lasso selection.
     pub ranges: Option<Vec<[u32; 2]>>,
+    /// Token from `document.revision`; required for a fresh facet-range selection.
     pub revision: Option<u64>,
     /// plane, cylinder, cone, or freeform (one bicubic height patch).
     pub kind: String,
@@ -55,7 +56,7 @@ fn members(args: &Args, src: &Source<'_>) -> Result<Vec<u32>> {
         let mut result = Vec::new();
         let mut previous = None;
         for &[lo, hi] in ranges {
-            if lo > hi || hi as usize >= src.mesh.triangles.len() / 3 || previous.is_some_and(|p| lo <= p) {
+            if lo > hi || hi as usize >= src.mesh.triangle_count() || previous.is_some_and(|p| lo <= p) {
                 return Err(bad(CMD, "Facet ranges are invalid or overlap. Select the patch again."));
             }
             let count = (hi as usize).saturating_sub(lo as usize).saturating_add(1);
@@ -84,42 +85,7 @@ fn members(args: &Args, src: &Source<'_>) -> Result<Vec<u32>> {
 
 /// Index compaction and coordinate-frame conversion only; no geometric decisions here.
 fn selected_data(src: &Source<'_>, indices: &[u32]) -> Result<(Vec<[f64; 3]>, Vec<[u32; 3]>, String)> {
-    let mut vertices = BTreeMap::new();
-    let mut positions = Vec::new();
-    let mut triangles = Vec::new();
-    let source_positions = src.mesh.positions.as_chunks::<3>().0;
-    let source_faces = src.mesh.triangles.as_chunks::<3>().0;
-    let mut hash = 14695981039346656037u64;
-    let mut hash_word = |word: u64| {
-        for b in word.to_le_bytes() {
-            hash = (hash ^ u64::from(b)).wrapping_mul(1099511628211);
-        }
-    };
-    hash_word(source_faces.len() as u64);
-    hash_word(source_positions.len() as u64);
-    for &index in indices {
-        hash_word(index as u64);
-        let face = source_faces.get(index as usize).ok_or_else(|| bad(CMD, "Selected facet no longer exists."))?;
-        let mut mapped = [0; 3];
-        for (slot, &vertex) in mapped.iter_mut().zip(face) {
-            hash_word(vertex as u64);
-            let local = source_positions.get(vertex as usize).ok_or_else(|| bad(CMD, "Invalid scan vertex index."))?;
-            for &value in local {
-                hash_word(value.to_bits());
-            }
-            *slot = if let Some(&n) = vertices.get(&vertex) {
-                n
-            } else {
-                let n = u32::try_from(positions.len()).map_err(|_| bad(CMD, "Patch vertex budget exceeded."))?;
-                let world = apply_point(&src.frame, Vec3::new(local[0], local[1], local[2]));
-                positions.push([world.x, world.y, world.z]);
-                vertices.insert(vertex, n);
-                n
-            };
-        }
-        triangles.push(mapped);
-    }
-    Ok((positions, triangles, format!("{hash:016x}")))
+    solidcraft_kernel::scan_edit_geometry::selected_patch(&src.mesh.positions, src.mesh.triangle_rows(), &src.frame, indices).map_err(|e| bad(CMD, e))
 }
 
 fn options(args: &Args) -> Result<Options> {
@@ -203,7 +169,10 @@ pub(super) fn refit(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn run_into(s: &mut Session, args: Args, replace: Option<u64>) -> Result<Value> {
-    if args.revision.is_some_and(|r| r != s.revision) {
+    if replace.is_none() && args.ranges.is_some() && args.revision.is_none() {
+        return Err(bad(CMD, "Facet ranges require the token from document.revision when selected."));
+    }
+    if args.revision.is_some_and(|r| r != s.design_revision()) {
         return Err(bad(CMD, "The design changed; select the scan patch again."));
     }
     let src = source(s, CMD, args.body.as_deref())?;
@@ -220,7 +189,15 @@ fn run_into(s: &mut Session, args: Args, replace: Option<u64>) -> Result<Value> 
     let inv = mat_inverse(&s.active_component_frame()).ok_or_else(|| bad(CMD, "Active component placement is singular."))?;
     let local = solidcraft_kernel::transform_matrix(&geometry, inv)?;
     let step = solidcraft_kernel::step_export(&[&local], "SolidCraft bounded scan surface")?;
-    let kind = FeatureKind::Import { file: format!("Fitted {} surface", args.kind), step: step.into(), components: Vec::new(), skip: Vec::new(), meshes: Vec::new() };
+    let kind = FeatureKind::Import {
+        records: None,
+        body_index: None,
+        file: format!("Fitted {} surface", args.kind),
+        step: step.into(),
+        components: Vec::new(),
+        skip: Vec::new(),
+        meshes: Vec::new(),
+    };
     let feature = if let Some(feature) = replace {
         s.doc_mut().feature_mut(feature).ok_or_else(|| bad(CMD, "Fitted surface is missing."))?.kind = kind;
         s.refresh();

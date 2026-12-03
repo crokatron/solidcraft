@@ -1,0 +1,17 @@
+{
+  "en": {
+    "regions.combine": "Combine checked regions into Name",
+    "regions.help": "Save the current lasso selection, or recall a named region to isolate or delete it. Changed topology is marked stale.",
+    "regions.hide": "Hide",
+    "regions.name": "Name",
+    "regions.recall": "Recall selection",
+    "regions.remove": "Remove saved selection",
+    "regions.rename": "Rename checked region",
+    "regions.rename_to": "New name",
+    "regions.save": "Save current selection",
+    "regions.show": "Show",
+    "regions.stale": "Stale selection",
+    "regions.title": "Saved scan regions",
+    "regions.worker_failed": "Region validation ended before completion."
+  }
+}

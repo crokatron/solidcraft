@@ -1,8 +1,8 @@
 //! Shared editable coordinate frame for body and component move handles.
 use crate::{SolveApp, gizmo, ui_kit};
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::{IDENTITY, Mat};
-use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::manipulation_geometry as mg;
 
 pub fn axes(frame: &Mat) -> [Vec3; 3] {
     [0, 1, 2].map(|i| Vec3::new(frame[i][0], frame[i][1], frame[i][2]))
@@ -20,8 +20,7 @@ pub fn vector(frame: &Mat, local: Vec3) -> Vec3 {
     a[0] * local.x + a[1] * local.y + a[2] * local.z
 }
 pub fn local(frame: &Mat, world: Vec3) -> Vec3 {
-    let a = axes(frame);
-    Vec3::new(world.dot(a[0]), world.dot(a[1]), world.dot(a[2]))
+    Vec3::from(mg::frame_coordinates(frame, [world.x, world.y, world.z]))
 }
 
 /// Rotate the handle orientation about one of its current axes, keeping its origin.
@@ -37,12 +36,7 @@ pub fn turn(frame: &Mat, axis: usize, radians: f64) -> Mat {
 }
 
 fn euler(frame: &Mat) -> [f64; 3] {
-    let pitch = (-frame[0][2]).clamp(-1., 1.).asin();
-    if pitch.cos().abs() > 1e-8 {
-        [frame[1][2].atan2(frame[2][2]), pitch, frame[0][1].atan2(frame[0][0])]
-    } else {
-        [0., pitch, (-frame[1][0]).atan2(frame[1][1])]
-    }
+    mg::frame_euler_xyz(frame)
 }
 fn from_euler(origin: Vec3, a: [f64; 3]) -> Mat {
     let r = gizmo::mul(&gizmo::mul(&gizmo::rotation(Vec3::Z, a[2]), &gizmo::rotation(Vec3::Y, a[1])), &gizmo::rotation(Vec3::X, a[0]));
@@ -78,12 +72,12 @@ fn reference_row(app: &SolveApp, ui: &mut egui::Ui, key: &mut String, label: &st
 pub fn rows(app: &SolveApp, ui: &mut egui::Ui, frame: &mut Mat, reference: &mut String) -> bool {
     let before = *frame;
     reference_row(app, ui, reference, solidcraft_ui_text::tr("move.handles_reference"), "source-csys");
-    let set = ui.button(solidcraft_ui_text::tr("move.handles_from_reference"));
+    let set = crate::ui_kit::button(ui, solidcraft_ui_text::tr("move.handles_from_reference"), crate::ui_kit::Button::Normal);
     crate::scenario::publish_handle("move-handles:from-reference", set.rect.center());
-    if set.clicked() {
-        if let Ok(m) = app.session.coordinate_frame(reference) {
-            *frame = m;
-        }
+    if set.clicked()
+        && let Ok(m) = app.session.coordinate_frame(reference)
+    {
+        *frame = m;
     }
     *frame != before
 }
@@ -155,7 +149,7 @@ pub fn pose_fields(app: &SolveApp, ui: &mut egui::Ui, frame: &mut Mat) -> bool {
 /// Target CSYS picker and explicit align action. A missing old reference remains stale.
 pub fn target_row(app: &SolveApp, ui: &mut egui::Ui, target: &mut String) -> bool {
     reference_row(app, ui, target, solidcraft_ui_text::tr("move.target_csys"), "target-csys");
-    let button = ui.button(solidcraft_ui_text::tr("move.align_handles_to_csys"));
+    let button = crate::ui_kit::button(ui, solidcraft_ui_text::tr("move.align_handles_to_csys"), crate::ui_kit::Button::Normal);
     crate::scenario::publish_handle("move-handles:align", button.rect.center());
     button.clicked()
 }

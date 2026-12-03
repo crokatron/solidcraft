@@ -1,8 +1,9 @@
 //! Fine point-to-point ICP on deterministic samples of the two imported scans.
 pub(super) mod coarse;
 use super::*;
-use solidcraft_doc::{IDENTITY, Mat, apply_vector, is_placement, mat_mul, rigid};
-use solidcraft_geom::Vec3Geom;
+use solidcraft_doc::{IDENTITY, Mat, is_placement, mat_mul};
+#[cfg(test)]
+use solidcraft_doc::{apply_vector, rigid};
 use std::sync::Arc;
 
 const ID: &str = "mesh.align_scans";
@@ -25,122 +26,16 @@ pub(super) struct Report {
     align_report: String,
 }
 
-fn coord(p: Vec3, k: usize) -> f64 {
-    [p.x, p.y, p.z][k]
-}
-
 // A balanced kd-tree stored in median order directly in the point array.
-fn build(points: &mut [Vec3], depth: usize) {
-    if points.len() < 2 {
-        return;
-    }
-    let (left, _, right) = points.select_nth_unstable_by(points.len() / 2, |a, b| coord(*a, depth % 3).total_cmp(&coord(*b, depth % 3)));
-    build(left, depth + 1);
-    build(right, depth + 1);
-}
-fn nearest(points: &[Vec3], p: Vec3, depth: usize, best: &mut (f64, Vec3)) {
-    if points.is_empty() {
-        return;
-    }
-    let (left, rest) = points.split_at(points.len() / 2);
-    let Some((node, right)) = rest.split_first() else { return };
-    let distance = (*node - p).len2();
-    if distance < best.0 {
-        *best = (distance, *node);
-    }
-    let off = coord(p, depth % 3) - coord(*node, depth % 3);
-    let (near, far) = if off <= 0. { (left, right) } else { (right, left) };
-    nearest(near, p, depth + 1, best);
-    if off * off < best.0 {
-        nearest(far, p, depth + 1, best);
-    }
-}
 
 fn samples(source: &Source<'_>, limit: usize) -> Result<Vec<Vec3>> {
-    let corners = &source.mesh.triangles;
-    let vertices = source.mesh.positions.as_chunks::<3>().0;
-    let count = limit.min(corners.len());
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let id = corners[i * (corners.len() - 1) / count.saturating_sub(1).max(1)];
-        let &[x, y, z] = vertices.get(id as usize).ok_or_else(|| bad(ID, "invalid mesh vertex"))?;
-        let p = apply_point(&source.frame, Vec3::new(x, y, z));
-        if !p.is_finite() {
-            return Err(bad(ID, "nonfinite scan point"));
-        }
-        out.push(p);
-    }
-    out.sort_unstable_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)).then(a.z.total_cmp(&b.z)));
-    out.dedup();
-    if out.len() < 3 {
-        return Err(bad(ID, "both scans need at least three distinct points"));
-    }
-    Ok(out)
-}
-
-type Match = (f64, Vec3, Vec3);
-fn matches(points: &[Vec3], target: &[Vec3], m: &Mat) -> (Vec<Match>, f64) {
-    let mut pairs: Vec<_> = points
-        .iter()
-        .map(|&p| {
-            let p = apply_point(m, p);
-            let mut hit = (f64::INFINITY, Vec3::ZERO);
-            nearest(target, p, 0, &mut hit);
-            (hit.0, p, hit.1)
-        })
-        .collect();
-    // Trim the largest residuals on scans with enough samples for partial overlap.
-    if pairs.len() >= 30 {
-        let keep = pairs.len() * 9 / 10;
-        pairs.select_nth_unstable_by(keep, |a, b| a.0.total_cmp(&b.0));
-        pairs.truncate(keep);
-    }
-    let rms = (pairs.iter().map(|r| r.0).sum::<f64>() / pairs.len() as f64).sqrt();
-    (pairs, rms)
+    solidcraft_kernel::scan_edit_geometry::sample_vertices(&source.mesh.positions, source.mesh.triangle_indices(), &source.frame, limit)
+        .map(|p| p.into_iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect())
+        .map_err(|e| bad(ID, e))
 }
 
 // Solve the three rotational normal equations about the centroids. Re-evaluate exact
 // Rodrigues rotations each step; the next match pass catches non-improving steps.
-fn step(pairs: &[Match]) -> Result<Mat> {
-    let (sum_p, sum_q) = pairs.iter().fold((Vec3::ZERO, Vec3::ZERO), |(p, q), &(_, a, b)| (p + a, q + b));
-    let p0 = sum_p / pairs.len() as f64;
-    let q0 = sum_q / pairs.len() as f64;
-    let mut system = [[0.; 4]; 3];
-    for &(_, p, q) in pairs {
-        let a = p - p0;
-        let b = q - q0;
-        let rhs = a.cross(b);
-        for (i, row) in system.iter_mut().enumerate() {
-            for (j, v) in row[..3].iter_mut().enumerate() {
-                *v += (if i == j { a.len2() } else { 0. }) - coord(a, i) * coord(a, j);
-            }
-            row[3] += coord(rhs, i);
-        }
-    }
-    let scale = system[0][0] + system[1][1] + system[2][2];
-    for i in 0..3 {
-        let pivot = (i..3).max_by(|&a, &b| system[a][i].abs().total_cmp(&system[b][i].abs())).unwrap_or(i);
-        system.swap(i, pivot);
-        let div = system[i][i];
-        if !div.is_finite() || div.abs() <= scale * 1e-12 {
-            return Err(bad(ID, "scan correspondences are collinear or degenerate"));
-        }
-        for v in &mut system[i][i..] {
-            *v /= div;
-        }
-        let unit = system[i];
-        for (k, row) in system.iter_mut().enumerate() {
-            if k != i {
-                let coeff = row[i];
-                for j in i..4 {
-                    row[j] -= coeff * unit[j];
-                }
-            }
-        }
-    }
-    let spin = Vec3::new(system[0][3], system[1][3], system[2][3]);
-    Ok(rigid(q0 - p0, p0, spin, spin.len().min(0.35)))
-}
 
 #[test]
 fn fine_alignment_recovers_a_rigid_scan_transform_and_preserves_reference() {
@@ -209,17 +104,12 @@ fn apply_world(s: &mut Session, id: &str, name: &str, transform: &Mat) -> Result
     if !solidcraft_doc::is_identity(&local) {
         plane::move_linked(s, moving.feature, moving.index, transform)?;
         edit(s, id, Some(name), |mesh, _| {
-            for xyz in Arc::make_mut(&mut mesh.positions).as_chunks_mut::<3>().0 {
-                let p = apply_point(&local, Vec3::new(xyz[0], xyz[1], xyz[2]));
-                if !p.is_finite() {
-                    return Err(bad(id, "alignment produced a nonfinite vertex"));
-                }
-                *xyz = [p.x, p.y, p.z];
-            }
-            for xyz in Arc::make_mut(&mut mesh.corner_normals).as_chunks_mut::<3>().0 {
-                let n = apply_vector(&local, Vec3::new(xyz[0], xyz[1], xyz[2]));
-                *xyz = [n.x, n.y, n.z];
-            }
+            solidcraft_kernel::scan_edit_geometry::transform_buffers(
+                Arc::make_mut(&mut mesh.positions),
+                Arc::make_mut(&mut mesh.corner_normals),
+                &local,
+            )
+            .map_err(|e| bad(id, e))?;
             Ok(())
         })?;
     }
@@ -239,42 +129,19 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let points = samples(&moving, 8192)?;
-    let mut target = samples(&fixed, 32768)?;
-    let start = *target.first().ok_or_else(|| bad(ID, "fixed scan has no sample points"))?;
-    let lo = target.iter().copied().fold(start, Vec3::min);
-    let hi = target.iter().copied().fold(start, Vec3::max);
-    let scale = (hi - lo).len();
-    let axis = target.iter().map(|&p| p - start).max_by(|a, b| a.len2().total_cmp(&b.len2())).unwrap_or(Vec3::ZERO);
-    if !scale.is_finite() || !target.iter().any(|&p| axis.cross(p - start).len() > scale * scale * 1e-12) {
-        return Err(bad(ID, "fixed scan points must span at least two directions"));
-    }
-    build(&mut target, 0);
-    let mut transform = IDENTITY;
-    let (mut pairs, initial) = matches(&points, &target, &transform);
-    if initial > scale * 0.25 {
-        return Err(bad(ID, "bring the overlapping scans roughly into alignment first"));
-    }
-    let mut rms = initial;
-    let mut steps = 0;
-    for _ in 0..limit {
-        let trial = mat_mul(&step(&pairs)?, &transform);
-        let (next, error) = matches(&points, &target, &trial);
-        if !error.is_finite() || error > rms {
-            break;
-        }
-        let gain = rms - error;
-        (transform, pairs, rms) = (trial, next, error);
-        steps += 1;
-        if gain <= scale * 1e-9 {
-            break;
-        }
-    }
-    if !is_placement(&transform) {
-        return Err(bad(ID, "invalid fitted rigid transform"));
-    }
-    if rms >= initial && initial > scale * 1e-9 {
-        return Err(bad(ID, "alignment did not improve; bring the scans closer first"));
-    }
+    let target = samples(&fixed, 32768)?;
+    let arrays = |p: &Vec3| [p.x, p.y, p.z];
+    let result = solidcraft_kernel::scan_edit_geometry::fine_align(
+        &points.iter().map(arrays).collect::<Vec<_>>(),
+        &target.iter().map(arrays).collect::<Vec<_>>(),
+        limit,
+    )
+    .map_err(|e| bad(ID, e))?;
+    let transform = result.transform;
+    let initial = result.before;
+    let rms = result.after;
+    let steps = result.iterations;
+    let correspondences = result.correspondences;
     apply_world(s, ID, &args.moving, &transform)?;
     Ok(json!(Report {
         moving: args.moving,
@@ -282,7 +149,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         rms_before_mm: initial,
         rms_after_mm: rms,
         iterations: steps,
-        correspondences: pairs.len(),
-        align_report: format!("Sample RMS {initial:.4} → {rms:.4} mm over {} matches in {steps} iterations.", pairs.len())
+        correspondences,
+        align_report: format!("Sample RMS {initial:.4} → {rms:.4} mm over {} matches in {steps} iterations.", correspondences)
     }))
 }

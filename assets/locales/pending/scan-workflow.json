@@ -40,7 +40,7 @@
     "workflow.text_35": "Stitch surfaces",
     "workflow.text_36": "Thicken surface",
     "workflow.text_37": "6 · Check and deliver",
-    "workflow.text_38": "Inspect the result and save the editable design. Compare Scans currently compares two meshes; CAD-to-scan deviation is not available yet.",
+    "workflow.text_38": "Inspect the result and save the editable design. Compare Scans compares two meshes. CAD-to-scan checks sample exact CAD boundaries and support point probes; a continuous deviation map is not available yet.",
     "workflow.text_39": "Inspect mesh",
     "workflow.text_40": "Compare two scans",
     "workflow.text_41": "Save design",

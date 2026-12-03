@@ -33,7 +33,7 @@ impl Default for Options {
 }
 const KINDS: [&str; 4] = ["plane", "cylinder", "cone", "freeform"];
 fn choice(ui: &mut egui::Ui, label: &str, id: &str, selected: &mut usize, keys: &[&str]) {
-    let labels: Vec<_> = keys.iter().map(|key| tr(key)).collect();
+    let labels: Vec<_> = keys.iter().map(|key| tr(*key)).collect();
     ui_kit::choice_row(ui, tr(label), id, selected, &labels.iter().map(|s| s.as_ref()).collect::<Vec<&str>>());
 }
 pub(crate) fn rows(
@@ -63,10 +63,10 @@ pub(crate) fn rows(
         ui_kit::choice_row(ui, tr("ui.scan_fit.fitted_surface"), "scan_fit_existing", &mut selected, &labels);
         if selected != previous {
             opts.feature = None;
-            if let Some((feature, _)) = selected.checked_sub(1).and_then(|i| fitted.get(i)) {
-                if let Some(recipe) = app.session.doc.metadata.0.get(&format!("scan_surface_fit:{feature}")) {
-                    *opts = recipe_options(*feature, &recipe["options"]);
-                }
+            if let Some((feature, _)) = selected.checked_sub(1).and_then(|i| fitted.get(i))
+                && let Some(recipe) = app.session.doc.metadata.0.get(&format!("scan_surface_fit:{feature}"))
+            {
+                *opts = recipe_options(*feature, &recipe["options"]);
             }
         }
         if let Some(feature) = opts.feature {
@@ -102,7 +102,7 @@ pub(crate) fn rows(
         );
         if opts.flow == 4 {
             for (key, value) in ["ui.scan_fit.flow_x", "ui.scan_fit.flow_y", "ui.scan_fit.flow_z"].iter().zip(&mut opts.vector) {
-                enter |= ui_kit::expr_row(ui, tr(key), value);
+                enter |= ui_kit::expr_row(ui, tr(*key), value);
             }
         }
         ui.add(egui::Label::new(tr("ui.scan_fit.flow_help")).wrap());
@@ -125,16 +125,17 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, angle: &str) -> Result<Vec<(S
     } else {
         let body = mesh_lasso::body(&d.inputs).ok_or_else(|| tr("ui.scan_fit.need_scan").to_string())?;
         if opts.selection == 1 {
-            d.facet_lasso.params(body, app.session.revision)?
+            d.facet_lasso.params(body, &app.session)?
         } else {
             let angle = app.session.doc.eval(angle, Unit::Unitless).map_err(|e| e.to_string())?;
             if !(0.0..=180.0).contains(&angle) {
                 return Err(tr("ui.scan_fit.bad_angle").to_string());
             }
+            let revision = app.session.followed_revision().ok_or("Selection revision is not ready; wait for the scan tool to refresh")?;
             if let Some(region) = d.extra.get("auto_region").and_then(Value::as_u64) {
-                json!({"body":body,"revision":app.session.revision,"auto_region":region,"angle":angle})
+                json!({"body":body,"revision":revision,"auto_region":region,"angle":angle})
             } else if let Some(Sel::Face { point, .. }) = d.inputs.first().and_then(|i| i.items.first()) {
-                json!({"body":body,"revision":app.session.revision,"point":[point.x,point.y,point.z],"angle":angle})
+                json!({"body":body,"revision":revision,"point":[point.x,point.y,point.z],"angle":angle})
             } else {
                 return Err(tr("ui.scan_fit.need_region").to_string());
             }
@@ -258,13 +259,15 @@ pub(crate) fn report(ui: &mut egui::Ui, v: &Value) {
 }
 
 fn recipe_options(feature: u64, recipe: &Value) -> Options {
-    let mut opts = Options::default();
-    opts.refit = true;
-    opts.feature = Some(feature);
-    opts.kind = KINDS.iter().position(|k| Some(*k) == recipe["kind"].as_str()).unwrap_or(3);
-    opts.tolerance = format!("{} mm", recipe["tolerance"].as_f64().unwrap_or(0.5));
-    opts.boundary_tolerance = format!("{} mm", recipe["boundary_tolerance"].as_f64().unwrap_or(0.5));
-    opts.fairing = recipe["fairing"].as_f64().unwrap_or(0.0001).to_string();
+    let mut opts = Options {
+        refit: true,
+        feature: Some(feature),
+        kind: KINDS.iter().position(|k| Some(*k) == recipe["kind"].as_str()).unwrap_or(3),
+        tolerance: format!("{} mm", recipe["tolerance"].as_f64().unwrap_or(0.5)),
+        boundary_tolerance: format!("{} mm", recipe["boundary_tolerance"].as_f64().unwrap_or(0.5)),
+        fairing: recipe["fairing"].as_f64().unwrap_or(0.0001).to_string(),
+        ..Default::default()
+    };
     if let Some(flow) = recipe["flow"].as_array().filter(|a| a.len() == 3) {
         opts.flow = 4;
         for (field, x) in opts.vector.iter_mut().zip(flow) {
@@ -285,10 +288,10 @@ pub(crate) fn init_refit(app: &SolveApp, opts: &mut Options) {
         }?;
         app.session.doc.metadata.0.contains_key(&format!("scan_surface_fit:{id}")).then_some(id)
     });
-    if let Some(feature) = feature {
-        if let Some(recipe) = app.session.doc.metadata.0.get(&format!("scan_surface_fit:{feature}")) {
-            *opts = recipe_options(feature, &recipe["options"]);
-        }
+    if let Some(feature) = feature
+        && let Some(recipe) = app.session.doc.metadata.0.get(&format!("scan_surface_fit:{feature}"))
+    {
+        *opts = recipe_options(feature, &recipe["options"]);
     }
 }
 /// Reopen the saved recipe, preserving its bounded selection and feature identity.

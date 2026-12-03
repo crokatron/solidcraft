@@ -46,6 +46,30 @@ pub(crate) fn record(app: &mut SolveApp, id: &str, reply: &Value) {
     app.mesh_report = Some(reply);
 }
 
+/// Successful topology work reports its backend measurements through the same completion
+/// hook for a direct run and an adopted worker transaction. A repeated Apply may clear its
+/// picks, but the completed report and notification remain until dismissed.
+pub(crate) fn completed(app: &mut SolveApp, id: &str, reply: &Value) {
+    let key = match id {
+        "mesh.global_remesh" => "remesh_report",
+        "mesh.decimate" => "decimate_report",
+        _ => return,
+    };
+    if reply["cancelled"] == true || reply["stopped"] == true {
+        return;
+    }
+    let Some(summary) = reply[key].as_str().filter(|text| !text.trim().is_empty()) else { return };
+    // Only the evaluated backend result can claim completion; previews, empty/no-op
+    // responses and refused transactions must never manufacture a success notification.
+    if reply["triangles_before"].as_u64().is_none() || reply["triangles_after"].as_u64().is_none() {
+        return;
+    }
+    let summary = summary.to_owned();
+    record(app, id, reply);
+    app.set_localized_status(summary, false);
+    app.status_sticky_at = app.status.as_ref().map(|(_, at, _)| *at);
+}
+
 pub(crate) fn window_command(report: &Value) -> &'static str {
     match report["report_command"].as_str() {
         Some("surface.match") => "surface.match",
@@ -70,6 +94,93 @@ pub(crate) fn window_command(report: &Value) -> &'static str {
         Some("mesh.heal_scan") => "mesh.heal_scan",
         _ => "mesh.inspect_topology",
     }
+}
+
+/// Format measured values without inventing zeroes for legacy reports or unmeasured fits.
+pub(crate) fn section_fit_errors(value: &Value) -> [String; 3] {
+    let unavailable = || tr!("ui.auto_sections_report.unavailable").to_string();
+    let error = |key: &str| {
+        if value["sampled_points"].as_u64() == Some(0) {
+            return tr!("ui.auto_sections_report.unmeasured").to_string();
+        }
+        value[key]
+            .as_f64()
+            .filter(|n| n.is_finite() && *n >= 0.)
+            .map(|n| if n > 0. && n < 0.00005 { format!("{n:.3e} mm") } else { format!("{n:.4} mm") })
+            .unwrap_or_else(unavailable)
+    };
+    [error("max_fit_error_mm"), error("rms_fit_error_mm"), section_count(value, "sampled_points")]
+}
+
+fn section_count(value: &Value, key: &str) -> String {
+    value[key].as_u64().map(|n| n.to_string()).unwrap_or_else(|| tr!("ui.auto_sections_report.unavailable").to_string())
+}
+
+fn section_families(value: &Value) -> String {
+    let Some(families) = value["curve_families"].as_array() else { return tr!("ui.auto_sections_report.unavailable").to_string() };
+    let labels: Vec<_> = families
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|family| match family {
+            "line" => tr!("ui.auto_sections_report.line"),
+            "circle" => tr!("ui.auto_sections_report.circle"),
+            "arc" => tr!("ui.auto_sections_report.arc"),
+            "spline" => tr!("ui.auto_sections_report.spline"),
+            other => other,
+        })
+        .collect();
+    if labels.is_empty() { tr!("ui.auto_sections_report.unavailable").to_string() } else { labels.join(", ") }
+}
+
+fn section_report(ui: &mut egui::Ui, report: &Value) {
+    if let Some(summary) = report["sections_report"].as_str() {
+        ui.add(egui::Label::new(summary).wrap());
+    }
+    let [maximum, rms, samples] = section_fit_errors(report);
+    for (label, value) in [
+        (tr!("ui.auto_sections_report.maximum"), &maximum),
+        (tr!("ui.auto_sections_report.rms"), &rms),
+        (tr!("ui.auto_sections_report.samples"), &samples),
+    ] {
+        ui_kit::row(ui, label, |ui| ui_kit::text(ui, value, ui_kit::Text::Cell));
+    }
+    ui.add(egui::Label::new(tr!("ui.auto_sections_report.metric_help")).wrap());
+    let Some(rows) = report["profiles"].as_array() else { return };
+    let total_curves = rows
+        .iter()
+        .try_fold(0_u64, |sum, row| sum.checked_add(row["curves"].as_u64()?))
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| tr!("ui.auto_sections_report.unavailable").to_string());
+    ui_kit::row(ui, tr!("ui.auto_sections_report.total_curves"), |ui| ui_kit::text(ui, &total_curves, ui_kit::Text::Cell));
+    let mut metrics = std::collections::BTreeSet::new();
+    for row in rows {
+        if let Some(metric) = row["fitting_metric"].as_str().filter(|text| !text.is_empty()) {
+            metrics.insert(metric);
+        }
+    }
+    for metric in metrics {
+        ui.add(egui::Label::new(tr!("ui.auto_sections_report.metric", metric = metric)).wrap());
+    }
+    egui::ScrollArea::vertical().max_height(solidcraft_theme::Tokens::get().form_card_width).show(ui, |ui| {
+        for row in rows {
+            ui.separator();
+            let name = row["name"].as_str().unwrap_or("—");
+            let offset = row["offset"]
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .map(|n| format!("{n:.3} mm"))
+                .unwrap_or_else(|| tr!("ui.auto_sections_report.unavailable").to_string());
+            ui.add(egui::Label::new(tr!("ui.auto_sections_report.station", name = name, offset = &offset)).wrap());
+            let [maximum, rms, samples] = section_fit_errors(row);
+            ui.add(egui::Label::new(tr!("ui.auto_sections_report.errors", maximum = &maximum, rms = &rms)).wrap());
+            let curves = section_count(row, "curves");
+            let families = section_families(row);
+            ui.add(egui::Label::new(tr!("ui.auto_sections_report.curves", curves = &curves, families = &families)).wrap());
+            let closed = section_count(row, "closed_profiles");
+            let closing = section_count(row, "closing_edges");
+            ui.add(egui::Label::new(tr!("ui.auto_sections_report.contours", samples = &samples, closed = &closed, closing = &closing)).wrap());
+        }
+    });
 }
 
 pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
@@ -117,7 +228,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
             if matches!(command, "mesh.fit_surface" | "mesh.fit_surface.refit") {
                 crate::scan_surface_fit::report(ui, report);
                 if let Some(feature) = report["feature"].as_u64() {
-                    let response = ui.button(solidcraft_ui_text::tr("ui.scan_fit.refit"));
+                    let response = crate::ui_kit::button(ui, solidcraft_ui_text::tr("ui.scan_fit.refit"), crate::ui_kit::Button::Normal);
                     solidcraft_ui_registry::publish_handle("fit:refit_surface", response.rect.center());
                     if response.clicked() {
                         refit_surface = Some(feature);
@@ -151,7 +262,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 if matches!(command, "mesh.fit_region_plane" | "mesh.symmetry_plane")
                     && let Some(id) = report["feature"].as_u64()
                 {
-                    let response = ui.button("Align Plane to CSYS");
+                    let response = crate::ui_kit::button(ui, "Align Plane to CSYS", crate::ui_kit::Button::Normal);
                     solidcraft_ui_registry::publish_handle("fit:align_plane", response.rect.center());
                     if response.clicked() {
                         align_plane = Some(id);
@@ -160,21 +271,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 return;
             }
             if command == "mesh.auto_sections" {
-                if let Some(msg) = report["sections_report"].as_str() {
-                    ui.label(msg);
-                }
-                if let Some(rows) = report["profiles"].as_array() {
-                    egui::ScrollArea::vertical().max_height(160.).show(ui, |ui| {
-                        for row in rows {
-                            ui.label(format!(
-                                "{} · {:.3} mm · {} closed profiles",
-                                row["name"].as_str().unwrap_or("Sketch"),
-                                row["offset"].as_f64().unwrap_or(0.),
-                                row["closed_profiles"].as_u64().unwrap_or(0)
-                            ));
-                        }
-                    });
-                }
+                section_report(ui, report);
                 return;
             }
             if command == "mesh.auto_regions" {
@@ -195,7 +292,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                 let code = (1 + i % 255) as u8;
                                 ui.horizontal(|ui| {
                                     ui.colored_label(crate::mesh_region_colors::color(code), "■");
-                                    let b = ui.selectable_label(colors.selected == i, label);
+                                    let b = crate::ui_kit::choice_chip(ui, &(label), &(label), colors.selected == i);
                                     solidcraft_ui_registry::publish_handle(&format!("region:{}", i + 1), b.rect.center());
                                     if b.clicked() {
                                         colors.selected = i;
@@ -210,7 +307,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
                             ("Fit Plane", "mesh.fit_region_plane"),
                             ("Fit Scan Surface", "mesh.fit_surface"),
                         ] {
-                            let b = ui.button(solidcraft_ui_text::tr_label(label));
+                            let b = crate::ui_kit::button(ui, solidcraft_ui_text::tr_label(label), crate::ui_kit::Button::Normal);
                             solidcraft_ui_registry::publish_handle(&format!("region:{id}"), b.rect.center());
                             if b.clicked() {
                                 use_region = Some((id, rows[i].clone(), colors.body.clone(), report["angle"].as_f64().unwrap_or(25.)));
@@ -269,7 +366,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
             && let crate::dialogs::Kind::MeshEdit { amount, .. } = &mut d.kind
         {
             *amount = angle.to_string();
-            d.inputs[0].items = vec![solidcraft_engine::Sel::Face { body, index: 0, point: solidcore_record::Vec3::new(x, y, z) }];
+            d.inputs[0].items = vec![solidcraft_engine::Sel::Face { body, index: 0, point: solidcraft_kernel::api::record::Vec3::new(x, y, z) }];
             d.extra.insert("auto_region".into(), row["region"].clone());
             if id == "mesh.fit_surface" {
                 d.scan_surface_fit.selection = 0;
@@ -279,5 +376,5 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 pub(crate) fn sample_color(within: bool) -> egui::Color32 {
-    if within { egui::Color32::from_rgb(76, 202, 169) } else { egui::Color32::from_rgb(247, 136, 64) }
+    if within { solidcraft_theme::Tokens::get().form_success } else { solidcraft_theme::Tokens::get().warning }
 }

@@ -8,26 +8,52 @@ pub mod api_queries;
 pub mod brep;
 pub mod contact;
 pub mod continuity;
+pub mod curve;
+pub mod curve_surface_gap;
+pub mod deviation;
 pub mod distance_bound;
 pub mod edge;
+pub mod edge_contacts;
 pub mod edge_turn;
 #[cfg(test)]
 pub(crate) mod exact;
 pub mod face;
+pub mod face_normal_angle;
 mod face_surface;
+pub mod faces_continue;
+pub mod flush_contact;
 pub mod geometry_snap;
+pub mod joint_offset;
+mod line_meeting;
 pub mod r#loop;
+pub mod manipulation_geometry;
 pub mod normal;
+pub mod path_plane;
+mod planar_disjoint;
+pub mod point_identity;
 pub mod poly;
 pub mod poly_properties;
+pub mod same_surface;
+pub mod scan_edit;
+pub mod scan_edit_geometry;
+pub mod scan_profile;
 pub mod scan_remesh;
 pub mod scan_surface_fit;
-pub mod scan_symmetry;
 pub mod scan_surface_patch;
+pub mod scan_symmetry;
+pub mod seam_bound;
+pub mod section_corners;
 pub mod tangent_edge;
 pub mod tess;
-
-pub use face_surface::face_surface_intersect;
+pub mod tube_cope;
+pub mod vertex_meet;
 
 /// Exact matching of trimmed fitted patches.
 pub mod surface_match;
+pub use face_surface::{
+    face_line_hits, face_surface_feet, face_surface_intersect, FaceLineHit, SurfaceFoot,
+};
+pub use line_meeting::{
+    distance_across_surface, line_unit_direction, nearer_line_meeting, nearest_line_hit,
+    point_along_line,
+};

@@ -91,7 +91,7 @@ pub fn fit_pairs(pairs: &[[[f64; 3]; 2]]) -> Result<PairFit> {
         let right = v(right)?;
         let mid = (left + right) * 0.5;
         let half = (right - left) * 0.5;
-        center = center + mid / (pairs.len() as f64);
+        center += mid / (pairs.len() as f64);
         data.push((mid, half));
     }
     let scale = data
@@ -201,7 +201,7 @@ pub fn align_to_csys(
     let sin = cross.length();
     let cos = n.dot(axis).clamp(-1., 1.);
     let (rot, angle) = if sin > 1e-12 {
-        (cross / sin, sin.atan2(cos))
+        (cross / sin, crate::math::det::atan2(sin, cos))
     } else if cos < 0. {
         let seed = if n.x.abs() < 0.8 {
             Vec3::new(1., 0., 0.)
@@ -213,7 +213,9 @@ pub fn align_to_csys(
         (axis, 0.)
     };
     let turn = |p: Vec3, r: Vec3, t: f64| {
-        p * t.cos() + r.cross(p) * t.sin() + r * (r.dot(p) * (1. - t.cos()))
+        p * crate::math::det::cos(t)
+            + r.cross(p) * crate::math::det::sin(t)
+            + r * (r.dot(p) * (1. - crate::math::det::cos(t)))
     };
     let rotate = |p: Vec3| turn(turn(p, rot, angle), axis, (clock_deg % 360.).to_radians());
     let pivot = o - axis * axis.dot(o) + shift;
@@ -221,12 +223,10 @@ pub fn align_to_csys(
     let x = rotate(Vec3::new(1., 0., 0.));
     let y = rotate(Vec3::new(0., 1., 0.));
     let z = rotate(Vec3::new(0., 0., 1.));
-    let angular_error_deg = rotate(n)
-        .cross(axis)
-        .length()
-        .atan2(rotate(n).dot(axis))
-        .to_degrees()
-        .abs();
+    let angular_error_deg =
+        crate::math::det::atan2(rotate(n).cross(axis).length(), rotate(n).dot(axis))
+            .to_degrees()
+            .abs();
     Ok(Alignment {
         transform: [
             [x.x, y.x, z.x, t.x],
@@ -293,14 +293,12 @@ mod tests {
     #[test]
     fn ambiguous_collinear_and_hostile_input_refused() {
         assert!(fit_pairs(&[]).is_err());
-        assert!(
-            fit_pairs(&[
-                [[-1., 0., 0.], [1., 0., 0.]],
-                [[-1., 1., 0.], [1., 1., 0.]],
-                [[-1., 2., 0.], [1., 2., 0.]]
-            ])
-            .is_err()
-        );
+        assert!(fit_pairs(&[
+            [[-1., 0., 0.], [1., 0., 0.]],
+            [[-1., 1., 0.], [1., 1., 0.]],
+            [[-1., 2., 0.], [1., 2., 0.]]
+        ])
+        .is_err());
         assert!(explicit_plane([f64::NAN, 0., 0.], [1., 0., 0.]).is_err());
         assert!(explicit_plane([0.; 3], [0.; 3]).is_err());
         let p = explicit_plane([0.; 3], [0., 0., 1.]).unwrap();

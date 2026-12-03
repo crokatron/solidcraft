@@ -1,7 +1,7 @@
 //! Plane and rotational primitive fitting, and boundary projection onto native surfaces.
 //! Original implementation: covariance/normal-plane initialization and bounded geometric
 //! least-squares refinement. No recursion; at most30 refinement iterations over15000 samples.
-use super::{Kind, Options, PreparedRegion, Report, invalid, ordered_uv_loops, trimmed_sheet};
+use super::{invalid, ordered_uv_loops, trimmed_sheet, Kind, Options, PreparedRegion, Report};
 use crate::geom::{
     axis2_placement::Axis2Placement, extent2d::Extent2d, matrix::Matrix, vector2d::Vec2,
 };
@@ -41,7 +41,7 @@ fn normal_axis(region: &PreparedRegion) -> Result<Vec3> {
     if total <= 0. {
         return Err(invalid("region has no usable normals"));
     }
-    mean = mean / total;
+    mean /= total;
     let mut m = Matrix::new(3, 3);
     for &(n, _, w) in &region.face_normals {
         let d = n - mean;
@@ -340,7 +340,7 @@ pub(super) fn fit(
     let mut angles = Vec::new();
     for p in &region.positions {
         let d = *p - origin;
-        angles.push(d.dot(y).atan2(d.dot(x)).rem_euclid(std::f64::consts::TAU));
+        angles.push(crate::math::det::atan2(d.dot(y), d.dot(x)).rem_euclid(std::f64::consts::TAU));
     }
     angles.sort_by(f64::total_cmp);
     let mut gap = 0.;
@@ -367,7 +367,7 @@ pub(super) fn fit(
             "a fitted rotational patch crosses a full wrap; split it at a seam before fitting",
         ));
     }
-    x = x * seam.cos() + y * seam.sin();
+    x = x * crate::math::det::cos(seam) + y * crate::math::det::sin(seam);
     y = axis.cross(x).unitize()?;
     let project = |p: Vec3| {
         let d = p - origin;
@@ -379,8 +379,7 @@ pub(super) fn fit(
             h
         };
         [
-            d.dot(y)
-                .atan2(d.dot(x))
+            crate::math::det::atan2(d.dot(y), d.dot(x))
                 .rem_euclid(std::f64::consts::TAU)
                 .to_degrees(),
             h,
@@ -439,7 +438,10 @@ pub(super) fn fit(
         parameters.insert(key.into(), v);
     }
     if options.kind == Kind::Cone {
-        parameters.insert("half_angle_deg".into(), size.atan().to_degrees());
+        parameters.insert(
+            "half_angle_deg".into(),
+            crate::math::det::atan(size).to_degrees(),
+        );
     }
     let mut output = report(region, options, parameters, |p| {
         deviation(p, &fitted, options.kind).unwrap_or(f64::NAN)

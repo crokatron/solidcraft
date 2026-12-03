@@ -56,27 +56,27 @@ pub fn decode(bytes: &[u8], faces: usize) -> Result<Arc<MeshAppearance>> {
     }
     let mut corner_uvs = Vec::new();
     corner_uvs.try_reserve_exact(uv).map_err(|_| invalid("could not reserve mesh UVs"))?;
-    for face in bytes.get(40..color_start).ok_or_else(|| invalid("short mesh UVs"))?.chunks_exact(24) {
+    for face in bytes.get(40..color_start).ok_or_else(|| invalid("short mesh UVs"))?.as_chunks::<24>().0 {
         let mut v = [[0.; 2]; 3];
-        for (slot, raw) in v.iter_mut().flatten().zip(face.chunks_exact(4)) {
-            let a: [u8; 4] = raw.try_into().map_err(|_| invalid("short mesh UV"))?;
+        for (slot, raw) in v.iter_mut().flatten().zip(face.as_chunks::<4>().0) {
+            let a = *raw;
             *slot = f32::from_le_bytes(a);
         }
         corner_uvs.push(v);
     }
     let mut corner_colors = Vec::new();
     corner_colors.try_reserve_exact(colors).map_err(|_| invalid("could not reserve mesh colours"))?;
-    for face in bytes.get(color_start..index_start).ok_or_else(|| invalid("short mesh colours"))?.chunks_exact(12) {
+    for face in bytes.get(color_start..index_start).ok_or_else(|| invalid("short mesh colours"))?.as_chunks::<12>().0 {
         let mut v = [[0; 4]; 3];
-        for (slot, raw) in v.iter_mut().zip(face.chunks_exact(4)) {
+        for (slot, raw) in v.iter_mut().zip(face.as_chunks::<4>().0) {
             slot.copy_from_slice(raw);
         }
         corner_colors.push(v);
     }
     let mut triangle_materials = Vec::new();
     triangle_materials.try_reserve_exact(indices).map_err(|_| invalid("could not reserve mesh materials"))?;
-    for raw in bytes.get(index_start..material_start).ok_or_else(|| invalid("short mesh materials"))?.chunks_exact(4) {
-        triangle_materials.push(u32::from_le_bytes(raw.try_into().map_err(|_| invalid("short mesh material"))?));
+    for raw in bytes.get(index_start..material_start).ok_or_else(|| invalid("short mesh materials"))?.as_chunks::<4>().0 {
+        triangle_materials.push(u32::from_le_bytes(*raw));
     }
     let materials: Arc<[MeshMaterial]> =
         serde_json::from_slice(bytes.get(material_start..).ok_or_else(|| invalid("short material payload"))?).map_err(|e| invalid(e.to_string()))?;

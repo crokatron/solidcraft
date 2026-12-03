@@ -4,9 +4,9 @@
 //! coordinates, material colours and embedded JPEG/PNG maps are retained. The file is
 //! untrusted: counts are capped and bad lines become warnings.
 
-use solidcore_record::Vec3;
 use solidcraft_geom::mesh_appearance::{MeshAppearance, MeshMaterial, MeshTexture};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
@@ -127,7 +127,7 @@ pub fn read_obj_with_assets(
             Some("vn") => {
                 let c: Vec<f64> = it.take(3).filter_map(|x| x.parse::<f64>().ok()).collect();
                 let normal = match c[..] {
-                    [x, y, z] => Vec3::new(x, y, z).normalized().filter(|n| n.is_finite()),
+                    [x, y, z] => solidcraft_kernel::scan_edit::authored_normal([x, y, z]).map(Vec3::from),
                     _ => None,
                 };
                 normals.push(normal.unwrap_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN)));
@@ -257,7 +257,8 @@ pub fn read_obj_with_assets(
         } else {
             None
         };
-        out.push(MeshObject { name, positions: mesh.positions, triangles: mesh.triangles, corner_normals, appearance, ..Default::default() });
+        let solidcraft_geom::Mesh { positions, triangles, .. } = mesh;
+        out.push(MeshObject { name, positions, triangles, corner_normals, appearance, ..Default::default() });
     }
     if out.is_empty() {
         return Err(IoError::Invalid("OBJ has no faces".into()));
@@ -310,18 +311,19 @@ fn read_materials(
             Some("Kd") => {
                 if let Some(m) = active.and_then(|i| materials.get_mut(i)) {
                     let c: Vec<f32> = fields.take(3).filter_map(|v| v.parse().ok()).collect();
-                    if let [r, g, b] = c.as_slice() {
-                        if c.iter().all(|v| v.is_finite() && (0. ..=1.).contains(v)) {
+                    match c.as_slice() {
+                        [r, g, b] if c.iter().all(|v| v.is_finite() && (0. ..=1.).contains(v)) => {
                             m.base_color = [*r, *g, *b, m.base_color[3]];
                         }
+                        _ => {}
                     }
                 }
             }
             Some("d" | "Tr") => {
-                if let Some(m) = active.and_then(|i| materials.get_mut(i)) {
-                    if let Some(v) = fields.next().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && (0. ..=1.).contains(v)) {
-                        m.base_color[3] = if line.starts_with("Tr") { 1. - v } else { v };
-                    }
+                if let Some((m, v)) = active.and_then(|i| materials.get_mut(i)).and_then(|m| {
+                    fields.next().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && (0. ..=1.).contains(v)).map(|v| (m, v))
+                }) {
+                    m.base_color[3] = if line.starts_with("Tr") { 1. - v } else { v };
                 }
             }
             Some("map_Kd") => {

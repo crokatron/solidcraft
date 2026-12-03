@@ -10,6 +10,8 @@ use crate::{Brep, Kernel, Result, SolidError, Vec3};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+type EdgeIncidences = BTreeMap<(usize, usize), Vec<(usize, usize, usize)>>;
+
 #[path = "scan_surface_fit/trim.rs"]
 mod trim;
 pub use trim::{ordered_uv_loops, trimmed_sheet};
@@ -20,9 +22,9 @@ const OP: &str = "query::scan_surface_fit";
 pub(super) fn invalid(why: &'static str) -> SolidError {
     SolidError::invalid_input(OP, why)
 }
+/// Target family for a bounded scan patch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-/// Target family for a bounded scan patch.
 pub enum Kind {
     /// Least-squares plane.
     Plane,
@@ -163,7 +165,7 @@ pub fn prepare_region(positions: &[[f64; 3]], triangles: &[[u32; 3]]) -> Result<
             .copied()
             .ok_or_else(|| invalid("missing scan vertex"))
     };
-    let mut edges: BTreeMap<(usize, usize), Vec<(usize, usize, usize)>> = BTreeMap::new();
+    let mut edges: EdgeIncidences = BTreeMap::new();
     for (fi, t) in faces.iter().enumerate() {
         let a = point(t[0])?;
         let b = point(t[1])?;
@@ -304,7 +306,7 @@ pub fn prepare_region(positions: &[[f64; 3]], triangles: &[[u32; 3]]) -> Result<
     if !weight.is_finite() || weight <= 0. {
         return Err(invalid("selected scan region has no finite area"));
     }
-    center = center / weight;
+    center /= weight;
     let mut covariance = Matrix::new(3, 3);
     for &(p, w) in &samples {
         let d = p - center;
@@ -469,12 +471,20 @@ mod tests {
         let mut t = Vec::new();
         for i in 0..17 {
             for j in 0..9 {
-                let angle = -0.8 + i as f64 * 0.1;
-                let h = 20. + j as f64;
+                let angle = -0.8 + f64::from(i) * 0.1;
+                let h = 20. + f64::from(j);
                 let q = match kind {
-                    Kind::Plane => [i as f64, j as f64, 0.],
-                    Kind::Cylinder => [10. * angle.cos(), 10. * angle.sin(), h],
-                    _ => [0.4 * h * angle.cos(), 0.4 * h * angle.sin(), h],
+                    Kind::Plane => [f64::from(i), f64::from(j), 0.],
+                    Kind::Cylinder => [
+                        10. * crate::math::det::cos(angle),
+                        10. * crate::math::det::sin(angle),
+                        h,
+                    ],
+                    _ => [
+                        0.4 * h * crate::math::det::cos(angle),
+                        0.4 * h * crate::math::det::sin(angle),
+                        h,
+                    ],
                 };
                 p.push(q);
             }
@@ -543,7 +553,10 @@ mod tests {
         .unwrap();
         eprintln!("cone {r:?}");
         assert_eq!(body.faces().len(), 1);
-        assert!((r.parameters["half_angle_deg"] - 0.4_f64.atan().to_degrees()).abs() < 0.01);
+        assert!(
+            (r.parameters["half_angle_deg"] - crate::math::det::atan(0.4).to_degrees()).abs()
+                < 0.01
+        );
         assert!(r.max_mm < 0.02);
     }
     #[test]
@@ -612,7 +625,7 @@ mod tests {
     #[test]
     fn primitive_native_topology_and_geometry_checks() {
         use crate::topology::brep::p2::ArenaNotifyState;
-        use crate::topology::brep::validation::{CheckLevel, check_brep_with_keys};
+        use crate::topology::brep::validation::{check_brep_with_keys, CheckLevel};
         for kind in [Kind::Plane, Kind::Cylinder, Kind::Cone] {
             let (p, t) = grid(kind, true);
             let mut k = Kernel::default();
@@ -707,7 +720,7 @@ mod tests {
         let mut triangles = Vec::new();
         for i in 0..3 {
             for j in 0..3 {
-                points.push([i as f64 * 20., j as f64 * 20., 0.]);
+                points.push([f64::from(i) * 20., f64::from(j) * 20., 0.]);
             }
         }
         for i in 0..2 {
@@ -720,10 +733,12 @@ mod tests {
             }
         }
         let mut kernel = Kernel::default();
-        let (mut body, report) = fit(&mut kernel, &points, &triangles, &Options::default()).unwrap();
+        let (mut body, report) =
+            fit(&mut kernel, &points, &triangles, &Options::default()).unwrap();
         assert_eq!(report.boundary_loops, 1);
         assert_eq!(body.edges().len(), 6);
-        let area = crate::mass::integrator::properties::brep_area(&kernel, &mut body, 1e-8).unwrap();
+        let area =
+            crate::mass::integrator::properties::brep_area(&kernel, &mut body, 1e-8).unwrap();
         assert!(
             (area - 1200.).abs() < 1e-5,
             "area={area}; a filled bounding box would be 1600"

@@ -26,7 +26,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::text(ui, app.tr("nx_shortcuts.import_hint"), ui_kit::Text::Hint("nx_shortcuts_hint"));
     let mut state = std::mem::take(&mut app.keymap.nx);
     if let Some(report) = &mut state.report {
-        ui.collapsing(app.tr("nx_shortcuts.report"), |ui| {
+        ui_kit::section(ui, "nx_shortcuts_report", app.tr("nx_shortcuts.report"), false, |ui| {
             ui.label(&state.source);
             ui_kit::text(ui, app.tr("nx_shortcuts.limit"), ui_kit::Text::Note("nx_shortcuts_limit"));
             if !app.keymap.read_only {

@@ -1,6 +1,5 @@
 use super::*;
 use solidcraft_doc::point_cloud::{ColorBy, Colors, Complex, Keep, MAX_POINTS, On, PointCloud, Points, Source as Property};
-use std::collections::HashSet;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -14,6 +13,7 @@ pub(super) struct Patch {
     body: String,
     name: Option<String>,
     ranges: Vec<[u32; 2]>,
+    /// Token from `document.revision` when the selection was made.
     revision: u64,
 }
 #[derive(Deserialize, JsonSchema)]
@@ -28,6 +28,7 @@ pub(super) struct Snippet {
     cloud: CloudKey,
     name: Option<String>,
     ranges: Vec<[u32; 2]>,
+    /// Token from `document.revision` when the selection was made.
     revision: u64,
 }
 #[derive(serde::Serialize, JsonSchema)]
@@ -51,8 +52,8 @@ fn checked_ranges(ranges: &[[u32; 2]], len: usize, cmd: &str) -> Result<()> {
     }
     Ok(())
 }
-fn current(s: &Session, rev: u64, id: &str) -> Result<()> {
-    if s.revision == rev { Ok(()) } else { Err(bad(id, "the design changed; draw the selection again")) }
+fn current(s: &mut Session, rev: u64, id: &str) -> Result<()> {
+    if s.design_revision() == rev { Ok(()) } else { Err(bad(id, "the design changed; draw the selection again")) }
 }
 
 fn store(s: &mut Session, mut c: PointCloud, requested: Option<String>, base: String, cmd: &str) -> Result<Value> {
@@ -87,9 +88,7 @@ fn mesh_cloud(s: &mut Session, cmd: &str, body: &str, name: Option<String>, rang
             "copying a photographic mesh to a coloured point cloud requires texture baking and is not supported yet; the original scan was not changed",
         ));
     }
-    let positions = src.mesh.positions.as_chunks::<3>().0;
-    let faces = src.mesh.triangles.as_chunks::<3>().0;
-    let mut selected = vec![false; positions.len()];
+    let faces = src.mesh.triangle_rows();
     let whole;
     let ranges = if let Some(ranges) = ranges {
         checked_ranges(ranges, faces.len(), cmd)?;
@@ -101,55 +100,18 @@ fn mesh_cloud(s: &mut Session, cmd: &str, body: &str, name: Option<String>, rang
         whole = [[0, faces.len() as u32 - 1]];
         &whole
     };
-    for &[a, b] in ranges {
-        for f in &faces[a as usize..=b as usize] {
-            for &vertex in f {
-                *selected.get_mut(vertex as usize).ok_or_else(|| bad(cmd, "invalid source mesh vertex"))? = true;
-            }
-        }
-    }
-    // A binary STL can repeat every corner. Deduplicate exact coordinates before f32 storage.
-    let mut distinct = HashSet::new();
-    let mut out = Vec::new();
-    let mut origin = None;
-    let mut colors = Vec::<u8>::new();
-    if let Some(appearance) = &src.mesh.appearance {
-        appearance.validate(faces.len()).map_err(|e| bad(cmd, e))?;
-        let mut colored_distinct = HashSet::new();
-        for &[a, b] in ranges {
-            for i in a as usize..=b as usize {
-                let material = appearance.triangle_materials.get(i).copied().unwrap_or(0) as usize;
-                let tint = appearance.materials.get(material).map(|m| m.base_color).unwrap_or([1.; 4]);
-                for j in 0..3 {
-                    let p = positions[faces[i][j] as usize];
-                    let rgb = appearance.corner_colors.get(i).map(|c| c[j]).unwrap_or([255; 4]);
-                    let color: [u8; 3] = std::array::from_fn(|k| (f32::from(rgb[k]) * tint[k]).round().clamp(0., 255.) as u8);
-                    let key = p.map(|v| if v == 0. { 0 } else { v.to_bits() });
-                    if !colored_distinct.insert((key, color)) {
-                        continue;
-                    }
-                    if colored_distinct.len() > MAX_POINTS {
-                        return Err(bad(cmd, "selection exceeds the point cloud limit"));
-                    }
-                    let center = *origin.get_or_insert(p);
-                    out.extend((0..3).map(|k| (p[k] - center[k]) as f32));
-                    colors.extend(color);
-                }
-            }
-        }
-    } else {
-        for (&p, keep) in positions.iter().zip(selected) {
-            if !keep || !distinct.insert(p.map(|v| if v == 0. { 0 } else { v.to_bits() })) {
-                continue;
-            }
-            if distinct.len() > MAX_POINTS {
-                return Err(bad(cmd, "selection exceeds the point cloud limit"));
-            }
-            let center = *origin.get_or_insert(p);
-            out.extend((0..3).map(|k| (p[k] - center[k]) as f32));
-        }
-    }
-    let [x, y, z] = origin.ok_or_else(|| bad(cmd, "no source vertices"))?;
+    let data = solidcraft_kernel::api::scan::MeshBuffers {
+        name: src.mesh.name.clone(),
+        positions: src.mesh.positions.clone(),
+        triangles: src.mesh.triangle_storage().clone(),
+        corner_normals: src.mesh.corner_normals.clone(),
+        color: src.mesh.color,
+        appearance: src.mesh.appearance.clone(),
+    };
+    let copied = solidcraft_kernel::scan_edit_geometry::cloud_vertices(&data, ranges, MAX_POINTS).map_err(|e| bad(cmd, e))?;
+    let [x, y, z] = copied.origin;
+    let out = copied.positions;
+    let colors = copied.colors;
     let has_colors = !colors.is_empty();
     let c = PointCloud {
         id: 0,
@@ -160,6 +122,7 @@ fn mesh_cloud(s: &mut Session, cmd: &str, body: &str, name: Option<String>, rang
         colors: Colors(colors.into()),
         source_points: 0,
         units: "mm".into(),
+        up: Default::default(),
         transform: src.frame,
         point_size: 2.,
         color_by: if has_colors { ColorBy::File } else { ColorBy::Single },
@@ -200,7 +163,7 @@ fn independent_embedded_clouds_keep_their_positions_filters_and_undo() {
     let cloud = &s.doc.point_clouds[0];
     let p = cloud.world_point(1).unwrap();
     assert_eq!([p.x, p.y, p.z], [20., 32., 40.]);
-    let rev = s.revision;
+    let rev = s.execute("document.revision", &json!({})).unwrap()["revision"].as_u64().unwrap();
     let patch = s.execute("mesh.copy_facet_cloud", &json!({"body":"Scan","ranges":[[1,1]],"revision":rev,"name":"Corner"})).unwrap();
     assert_eq!(patch["points"], 3);
     assert!(s.execute("mesh.copy_facet_cloud", &json!({"body":"Scan","ranges":[[1,1]],"revision":rev})).is_err());
@@ -210,14 +173,20 @@ fn independent_embedded_clouds_keep_their_positions_filters_and_undo() {
     assert_eq!(count, 2);
     assert_eq!(preview.len(), 2);
     assert_eq!(ranges, [[0, 1]]);
-    let rev = s.revision;
+    let rev = s.execute("document.revision", &json!({})).unwrap()["revision"].as_u64().unwrap();
     let snippet = s.execute("pointcloud.copy_snippet", &json!({"cloud":r["cloud"],"ranges":ranges,"revision":rev,"name":"Rail"})).unwrap();
     assert_eq!(snippet["points"], 2);
     s.execute("pointcloud.edit", &json!({"cloud":"Reference","visible":false})).unwrap();
     assert!(!s.doc.point_clouds[0].visible && s.doc.point_clouds[1].visible && s.doc.point_clouds[2].visible);
     assert!(s.lasso_cloud_points("Reference", |p| Some([p.x, p.y, p.z]), &poly).is_err());
-    let cold = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    // Point arrays live in native container blobs; plain Document JSON now stores
+    // only their metadata and deliberately serializes empty point placeholders.
+    let saved = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let cold = solidcraft_io::read_design(&saved).unwrap();
     assert_eq!(cold.point_clouds, s.doc.point_clouds);
+    let reopened = Session::new(cold);
+    assert_eq!(reopened.doc.point_clouds[0].world_point(1), s.doc.point_clouds[0].world_point(1));
+    assert_eq!(reopened.doc.point_clouds[0].filters, s.doc.point_clouds[0].filters);
     for _ in 0..5 {
         s.execute("edit.undo", &json!({})).unwrap();
     }
@@ -319,10 +288,13 @@ pub(super) fn snippet(s: &mut Session, p: &Value) -> Result<Value> {
     let mut mask = vec![false; src.len()];
     let keep = shown(src);
     for [lo, hi] in a.ranges {
-        for i in lo as usize..=hi as usize {
+        let first = lo as usize;
+        let selected = mask.get_mut(first..=hi as usize).ok_or_else(|| bad(id, "invalid source point range"))?;
+        for (offset, selected) in selected.iter_mut().enumerate() {
+            let i = first + offset;
             let p = src.world_point(i).ok_or_else(|| bad(id, "invalid source point"))?;
             if keep(i, p) {
-                mask[i] = true;
+                *selected = true;
                 points.extend(src.points.get(i).ok_or_else(|| bad(id, "invalid source point"))?);
                 if let Some(rgb) = src.colors.get(i) {
                     colors.extend(rgb);

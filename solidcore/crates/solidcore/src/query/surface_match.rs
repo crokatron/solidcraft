@@ -137,8 +137,10 @@ impl Poly {
         let mut out = Vec3::ZERO;
         for i in ds..=N {
             for j in dr..=N {
-                let a =
-                    fall(i, ds) * fall(j, dr) * s.powi((i - ds) as i32) * r.powi((j - dr) as i32);
+                let a = fall(i, ds)
+                    * fall(j, dr)
+                    * crate::math::det::powi(s, (i - ds) as i32)
+                    * crate::math::det::powi(r, (j - dr) as i32);
                 out += self.get(i, j)? * a;
             }
         }
@@ -167,9 +169,9 @@ fn scalar_power(a: [f64; 3], n: usize) -> Vec<(usize, usize, f64)> {
                 j,
                 choose(n, i)
                     * choose(n - i, j)
-                    * a[0].powi((n - i - j) as i32)
-                    * a[1].powi(i as i32)
-                    * a[2].powi(j as i32),
+                    * crate::math::det::powi(a[0], (n - i - j) as i32)
+                    * crate::math::det::powi(a[1], i as i32)
+                    * crate::math::det::powi(a[2], j as i32),
             ));
         }
     }
@@ -307,7 +309,7 @@ fn boundary(
                 .last()
                 .ok_or_else(|| invalid("empty trim control polygon"))?;
             let d = [last[0] - first[0], last[1] - first[1]];
-            let length = d[0].hypot(d[1]);
+            let length = crate::math::det::hypot(d[0], d[1]);
             if length < 1e-12 {
                 return Err(invalid("collapsed trim control polygon"));
             }
@@ -400,11 +402,11 @@ fn normalize(p: &Poly, min: [f64; 2], width: [f64; 2]) -> Result<Poly> {
                         u,
                         v,
                         c * (choose(i, u)
-                            * min[0].powi((i - u) as i32)
-                            * width[0].powi(u as i32)
+                            * crate::math::det::powi(min[0], (i - u) as i32)
+                            * crate::math::det::powi(width[0], u as i32)
                             * choose(j, v)
-                            * min[1].powi((j - v) as i32)
-                            * width[1].powi(v as i32)),
+                            * crate::math::det::powi(min[1], (j - v) as i32)
+                            * crate::math::det::powi(width[1], v as i32)),
                     )?;
                 }
             }
@@ -459,11 +461,11 @@ fn edge_curve(p: &Poly, a: [f64; 2], b: [f64; 2]) -> Result<Curve> {
             for u in 0..=i {
                 for v in 0..=j {
                     let coefficient = choose(i, u)
-                        * a[0].powi((i - u) as i32)
-                        * (b[0] - a[0]).powi(u as i32)
+                        * crate::math::det::powi(a[0], (i - u) as i32)
+                        * crate::math::det::powi(b[0] - a[0], u as i32)
                         * choose(j, v)
-                        * a[1].powi((j - v) as i32)
-                        * (b[1] - a[1]).powi(v as i32);
+                        * crate::math::det::powi(a[1], (j - v) as i32)
+                        * crate::math::det::powi(b[1] - a[1], v as i32);
                     *power
                         .get_mut(u + v)
                         .ok_or_else(|| invalid("edge degree exceeded"))? +=
@@ -632,7 +634,7 @@ pub fn match_trimmed(
         for j in 0..=order {
             let delta = neighbour.get(i, j)? - original.get(i, j)?;
             matched.add(i, j, delta)?;
-            matched.add(i, 3, delta * (-far.powi(j as i32 - 3)))?;
+            matched.add(i, 3, delta * (-crate::math::det::powi(far, j as i32 - 3)))?;
         }
     }
     let normalized = normalize(&matched, min, width)?;
@@ -650,7 +652,7 @@ pub fn match_trimmed(
     )?;
     let mut report=MatchReport{requested_order:format!("{:?}",options.order).to_lowercase(),construction:"Exact polynomial jets under an invertible affine edge reparameterization; Bernstein projected-Jacobian bound proves regularity. Normals and full curvature tensor are sampled diagnostics.".into(),seam_gap_bound_mm:jet_bound(&actual,&neighbour,0)?,first_jet_bound:jet_bound(&actual,&neighbour,1)?,second_jet_bound:jet_bound(&actual,&neighbour,2)?,max_gap_mm:0.,max_normal_angle_deg:0.,max_curvature_jump_per_mm:0.,samples:65,control_points_u:7,control_points_v:7,boundary_loops:loops.len(),boundary_edges:0,source_displacement_bound_mm:0.,regularity_verified:true};
     for i in 0..65 {
-        let s = i as f64 / 64.;
+        let s = f64::from(i) / 64.;
         let p = actual.eval(s, 0., 0, 0)?;
         let q = neighbour.eval(s, 0., 0, 0)?;
         let a = actual.eval(s, 0., 1, 0)?;
@@ -666,13 +668,15 @@ pub fn match_trimmed(
         report.max_gap_mm = report.max_gap_mm.max((p - q).length());
         report.max_normal_angle_deg = report
             .max_normal_angle_deg
-            .max(n.cross(m).length().atan2(n.dot(m)).to_degrees());
+            .max(crate::math::det::atan2(n.cross(m).length(), n.dot(m)).to_degrees());
         let e1 = a.unitize()?;
         let e2 = n.cross(e1);
         let c = curvature(&actual, s, 0., e1, e2, n)?;
         let d = curvature(&neighbour, s, 0., e1, e2, m)?;
-        let jump =
-            ((c[0] - d[0]).powi(2) + 2. * (c[1] - d[1]).powi(2) + (c[2] - d[2]).powi(2)).sqrt();
+        let jump = (crate::math::det::powi(c[0] - d[0], 2)
+            + 2. * crate::math::det::powi(c[1] - d[1], 2)
+            + crate::math::det::powi(c[2] - d[2], 2))
+        .sqrt();
         report.max_curvature_jump_per_mm = report.max_curvature_jump_per_mm.max(jump);
     }
     let scale = source
@@ -836,7 +840,7 @@ mod tests {
         let curve = edge_curve(&p, [0.2, 0.1], [0.8, 0.9]).unwrap();
         let k = Kernel::default();
         for i in 0..21 {
-            let t = i as f64 / 20.;
+            let t = f64::from(i) / 20.;
             let expected = p.eval(0.2 + 0.6 * t, 0.1 + 0.8 * t, 0, 0).unwrap();
             let got = curve.evaluate(&k, t, 0, true, false).unwrap()[0];
             assert!((got - expected).length() < 1e-10);

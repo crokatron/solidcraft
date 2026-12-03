@@ -86,16 +86,14 @@
 //!   `SmCircle` (`curve.ellipse_p1`) and calls `SmCurve::IsArc`
 //!   (`curve.curve_p5`, [`crate::curve::curve::p5::is_arc_base`]); `CreateSimpleOffset`
 //!   calls `SmCurve::IsArc` too. It approximates an [`OffsetCurve`] with
-//!   `SmCurve::ApproximateCurve` ([`Curve::approximate_curve`]), passing the
-//!   caller's `bOptMatchParameterization` as `bOptCreateAnalytics` and `FALSE` for
-//!   matching, as upstream (WR-37; with
-//!   [`crate::kernel::UpstreamFixes::bspline_simple_offset_matches_parameterization`],
-//!   `bOptCreateAnalytics` is `false` and `bOptMatchParameterization` is forwarded in
-//!   its own slot).
-//! - **Statuses passed on (WR-663).** With the opt-in
-//!   `Kernel::fixes.query_statuses_pass_on`, `CreateAnalyticCurve`'s knot insertion and
-//!   `CreateSimpleOffset`'s frame are passed on, and `IsDegenerate` is `false` without a
-//!   NURB, as the fork (tangency-labs/smlib 8843967).
+//!   `SmCurve::ApproximateCurve` ([`Curve::approximate_curve`]).
+//! - **`CreateSimpleOffset` matches the parameterization** (not upstream, WR-37, #2141):
+//!   it passes `false` for `ApproximateCurve`'s `bOptCreateAnalytics` and forwards the
+//!   caller's `bOptMatchParameterization` in its own slot, where upstream passes it as
+//!   `bOptCreateAnalytics` and `FALSE` for matching.
+//! - **Statuses passed on (WR-663).** `CreateAnalyticCurve`'s knot insertion and
+//!   `CreateSimpleOffset`'s frame are passed on where upstream ignores them, and
+//!   `IsDegenerate` is `false` without a NURB, as the fork (tangency-labs/smlib 8843967).
 
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::{Ellipse, EllipseOptions};
@@ -292,11 +290,10 @@ fn offset_curve_approximation(
 }
 
 /// `SmCurve::ApproximateCurve(ctx, breaks, tol, gap, approx, ...)` of `curve`: the
-/// approximation and its maximum gap. Upstream passes the caller's
-/// `bOptMatchParameterization` in the `bOptCreateAnalytics` slot and `FALSE` for
-/// matching the parameterization (WR-37); kept by default, or fixed to
-/// `(false, match_parameterization)` with
-/// [`crate::kernel::UpstreamFixes::bspline_simple_offset_matches_parameterization`].
+/// approximation and its maximum gap, with `bOptCreateAnalytics` `false` and
+/// `match_parameterization` in its own slot (not upstream, WR-37: upstream passes the
+/// caller's `bOptMatchParameterization` in the `bOptCreateAnalytics` slot and `FALSE`
+/// for matching the parameterization).
 fn approximate_curve(
     k: &Kernel,
     curve: &Curve,
@@ -305,10 +302,9 @@ fn approximate_curve(
     match_parameterization: bool,
 ) -> Result<(BSplineCurve, f64)> {
     const OP: &str = "nurbs::b_spline_curve::p2::approximate_curve";
-    let fix = k.fixes.bspline_simple_offset_matches_parameterization;
     let opts = crate::curve::curve::p1::ApproximateCurveOptions {
-        create_analytics: !fix && match_parameterization,
-        match_parameterization: fix && match_parameterization,
+        create_analytics: false,
+        match_parameterization,
         just_copy_bsplines: false,
     };
     let r = curve.approximate_curve(k, breaks, approx_tol_3d, &opts)?;
@@ -375,6 +371,7 @@ fn make_circle(
     dim: u64,
     curve: &BSplineCurve,
 ) -> Result<AnalyticCurve> {
+    crate::curve::curve::p3::charge_query_work(k, Some(512), OP_ANALYTIC)?;
     let c = Ellipse::new_circle(
         k,
         frame.origin(),
@@ -439,34 +436,6 @@ impl BSplineCurve {
     /// `SM_ERR` without a NURB.
     pub fn is_intersector_approx(&self) -> Result<bool> {
         Ok(self.degree()? == 3 && self.is_piecewise_c0()?)
-    }
-
-    /// Certified boxes covering the part of the curve over `interval`, one per knot span
-    /// that meets it ([`crate::nurbs::nurbs_crv::crv_span_boxes`]); `None`, meaning no
-    /// certified cover, without a NURB, when the weights, knots or interval cannot be
-    /// read as a cover, or while evaluation beyond the natural interval is enabled.
-    /// Not upstream.
-    #[must_use]
-    pub fn span_boxes(&self, interval: &Extent1d) -> Option<Vec<Extent3d>> {
-        if self.is_out_of_bounds_enabled() {
-            return None;
-        }
-        crate::nurbs::nurbs_crv::crv_span_boxes(self.nurb.as_ref()?, interval)
-    }
-
-    /// The refinable certified cover ([`crate::nurbs::nurbs_crv::CurveCover`]) over
-    /// `interval`, refined `depth` times; `None` under the conditions of
-    /// [`BSplineCurve::span_boxes`]. Not upstream.
-    #[must_use]
-    pub fn cover(
-        &self,
-        interval: &Extent1d,
-        depth: usize,
-    ) -> Option<crate::nurbs::nurbs_crv::CurveCover> {
-        if self.is_out_of_bounds_enabled() {
-            return None;
-        }
-        crate::nurbs::nurbs_crv::CurveCover::new(self.nurb.as_ref()?, interval, depth)
     }
 
     /// Bounding boxes of the part of the curve over `interval` (clamped to the natural
@@ -572,7 +541,7 @@ impl BSplineCurve {
         if num_points < 1 {
             return Err(SolidError::b_spline(
                 OP_BBOX,
-                BSplineFailure::Failed("the span range has no points"),
+                BSplineFailure::IntervalSelectsNoControlPoints,
             ));
         }
 
@@ -746,6 +715,53 @@ impl BSplineCurve {
         Ok(out)
     }
 
+    /// Whether the curve, a circle about `frame`, goes round it by more than one full turn
+    /// over `interval`: the turns of its steps between sample points, a quarter of the way
+    /// through each knot span (each step is far under half a turn, so none is read as its
+    /// supplement), added with their signs.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` without a NURB; those of the knot and point queries.
+    fn turns_more_than_once(
+        &self,
+        k: &Kernel,
+        frame: &Axis2Placement,
+        interval: &Extent1d,
+    ) -> Result<bool> {
+        let (knots, _) = self.knots(None)?;
+        let mut breaks = vec![interval.min()];
+        breaks.extend(
+            knots
+                .iter()
+                .copied()
+                .filter(|&t| t > interval.min() && t < interval.max()),
+        );
+        breaks.push(interval.max());
+        breaks.sort_by(f64::total_cmp);
+        breaks.dedup();
+
+        let z = frame.z_axis();
+        let mut previous: Option<Vec3> = None;
+        let mut turned = 0.0_f64;
+        for (i, w) in breaks.windows(2).enumerate() {
+            let &[lo, hi] = w else { continue };
+            // (the last span ends at its break, the others at the next span's start)
+            for step in 0..4 + usize::from(i + 2 == breaks.len()) {
+                crate::curve::curve::p3::charge_query_work(k, Some(64), OP_ANALYTIC)?;
+                self.charge_query_point(k, OP_ANALYTIC)?;
+                let at = lo + (hi - lo) * (step as f64) / 4.0;
+                let v = self.evaluate_point(at)? - frame.origin();
+                if let Some(before) = previous {
+                    // (a step that cannot be measured turns nothing)
+                    turned += z.ccw_angle_between(before, v).unwrap_or(0.0);
+                }
+                previous = Some(v);
+            }
+        }
+        Ok(turned.abs() > 2.0 * PI + 1e-6)
+    }
+
     /// An analytic (line or circle) equivalent of the curve over `interval` when the
     /// curve is one to the scaled zero of its point at `0.456789` of the interval
     /// (`CreateAnalyticCurve`; `USE_ANALYTICS` is defined in `SmConfig.h`): a degree 1
@@ -763,6 +779,8 @@ impl BSplineCurve {
         interval: &Extent1d,
     ) -> Result<Option<AnalyticCurve>> {
         // use midPoint to set dScaledZero
+        crate::curve::curve::p3::charge_query_work(k, Some(512), OP_ANALYTIC)?;
+        self.charge_query_point(k, OP_ANALYTIC)?;
         let mid_pnt = self.evaluate_point(interval.evaluate(0.456789))?;
         let scaled_zero = EFF_ZERO * (1.0 + mid_pnt.max_dimension());
 
@@ -771,6 +789,19 @@ impl BSplineCurve {
         // check for a line bspline (degree = 1; controlPointCount == 2)
         if self.degree()? == 1 && self.number_control_points()? == 2 {
             // the IsLine check will always pass because of the previous definition check
+            if let Some(work) = k.context.proof_work() {
+                // is_line reads two control points directly for a non-rational
+                // segment; only a rational segment can take nine native D1 samples.
+                let cost = if self.is_rational()? {
+                    self.proof_native_work(1, false)
+                        .and_then(|n| n.checked_mul(9)?.checked_add(512 + 10))
+                } else {
+                    Some(512 + 10)
+                };
+                if !work.charge(cost) {
+                    return Err(work.stopped(OP_ANALYTIC));
+                }
+            }
             if let Some((line_pnt, line_vec)) = self.is_line(10, scaled_zero)? {
                 // lineVec = EndPoint - StartPoint and if lineVec=0 IsLine=FALSE
                 let line_origin = line_pnt - interval.min() * (line_vec / interval.length());
@@ -789,6 +820,16 @@ impl BSplineCurve {
             if let Some((frame, radius, mut start_angle, mut end_angle)) =
                 curve_is_arc(k, self, 20, scaled_zero)?
             {
+                // Not upstream: the arc's end angle is its end point's angle taken modulo
+                // a turn, so a curve that goes round more than once (a curve extended to ten
+                // times its length is ten turns of a circle) would be given the arc of its
+                // last partial turn, and a point on the circle off that arc would have no
+                // solution, where the curve passes through it every turn. That curve is no
+                // circular arc: it keeps its B-spline form, which solves for every turn.
+                if self.turns_more_than_once(k, &frame, interval)? {
+                    return Ok(None);
+                }
+
                 // whole curve is circular arc
                 let nurb_ivl = self.natural_interval();
 
@@ -796,7 +837,9 @@ impl BSplineCurve {
                 //      compute analytic interval for given interval
                 if !nurb_ivl.is_contained_by(interval, 0.0) {
                     // evaluate endPoints and endVecs (statuses ignored upstream)
+                    self.charge_query_point(k, OP_ANALYTIC)?;
                     let start_point = self.evaluate_point(interval.min())?;
+                    self.charge_query_point(k, OP_ANALYTIC)?;
                     let end_point = self.evaluate_point(interval.max())?;
                     let start_vec = start_point - frame.origin();
                     let end_vec = end_point - frame.origin();
@@ -829,21 +872,63 @@ impl BSplineCurve {
                 // SMLib rule: circles are represented as degree 2 rational BSplines with
                 // all internal knots doubled.
                 let mut crv: Option<Self> = None;
+                if let Some(work) = k.context.proof_work() {
+                    let cost = self
+                        .gw_nurb()
+                        .and_then(|n| u64::try_from(n.knots().len()).ok())
+                        .and_then(|n| {
+                            n.checked_mul(2)?
+                                .checked_add(8)?
+                                .checked_mul(48)?
+                                .checked_add(48)
+                        });
+                    if !work.charge(cost) {
+                        return Err(work.stopped(OP_ANALYTIC));
+                    }
+                }
                 let (knots, multiplicities) = self.knots(None)?;
                 for i in 1..multiplicities.len().saturating_sub(1) {
+                    crate::curve::curve::p3::charge_query_work(k, Some(1), OP_ANALYTIC)?;
                     // copy the BSplineCurve and make its knots double
                     if multiplicities.get(i).copied() != Some(2) {
+                        if crv.is_none() {
+                            if let Some(work) = k.context.proof_work() {
+                                if !work.charge(self.proof_base_copy_work()) {
+                                    return Err(work.stopped(OP_ANALYTIC));
+                                }
+                            }
+                        }
                         let c = crv.get_or_insert_with(|| self.copy());
                         let knot = knots
                             .get(i)
                             .copied()
                             .ok_or_else(|| invalid(OP_ANALYTIC, "knot index out of range"))?;
-                        // (status ignored upstream; passed on with the opt-in
-                        // `query_statuses_pass_on`, tangency-labs/smlib 8843967)
-                        let r = c.insert_one_knot(knot, 1);
-                        if k.fixes.query_statuses_pass_on {
-                            r?;
+                        // (status ignored upstream; passed on as the fork,
+                        // tangency-labs/smlib 8843967)
+                        if let Some(work) = k.context.proof_work() {
+                            let cost = (|| {
+                                let nurb = c.gw_nurb()?;
+                                let n = u64::try_from(nurb.cpts().len()).ok()?;
+                                let raw_k = u64::try_from(nurb.knots().len()).ok()?;
+                                let q = u64::try_from(nurb.degree()).ok()?.checked_add(1)?;
+                                // Complete r=1 insertion and the actual swap-in
+                                // copy/fixup; includes the additional COW Arc.
+                                232_u64
+                                    .checked_add(n.checked_add(1)?.checked_mul(32)?)?
+                                    .checked_add(raw_k.checked_add(1)?.checked_mul(32)?)?
+                                    .checked_add(q.checked_mul(32)?)?
+                                    .checked_add(
+                                        n.checked_add(raw_k)?.checked_add(q)?.checked_mul(4)?,
+                                    )?
+                                    .checked_add(32)?
+                                    .checked_add(raw_k.checked_add(1)?.checked_mul(4)?)?
+                                    .checked_add(16)
+                            })();
+                            if !work.charge(cost) {
+                                return Err(work.stopped(OP_ANALYTIC));
+                            }
                         }
+                        c.insert_one_knot(knot, 1)?;
                     }
                 }
 
@@ -866,7 +951,17 @@ impl BSplineCurve {
         };
 
         // if original and analytic given interval begin endpoints are too far apart
+        self.charge_query_point(k, OP_ANALYTIC)?;
         let or_pnt = self.evaluate_point(interval.min())?;
+        if let Some(work) = k.context.proof_work() {
+            let cost = match &a {
+                AnalyticCurve::Line(_) => Some(125),
+                AnalyticCurve::Circle(c) => c.base().proof_native_point_work(work),
+            };
+            if !work.charge(cost) {
+                return Err(work.stopped(OP_ANALYTIC));
+            }
+        }
         let an_pnt = a.evaluate_point(interval.min())?;
         if or_pnt.distance(an_pnt) > scaled_zero {
             // don't return the analytic object
@@ -874,7 +969,17 @@ impl BSplineCurve {
         }
 
         // if original and analytic end given interval endpoints are too far apart
+        self.charge_query_point(k, OP_ANALYTIC)?;
         let or_pnt = self.evaluate_point(interval.max())?;
+        if let Some(work) = k.context.proof_work() {
+            let cost = match &a {
+                AnalyticCurve::Line(_) => Some(125),
+                AnalyticCurve::Circle(c) => c.base().proof_native_point_work(work),
+            };
+            if !work.charge(cost) {
+                return Err(work.stopped(OP_ANALYTIC));
+            }
+        }
         let an_pnt = a.evaluate_point(interval.max())?;
         if or_pnt.distance(an_pnt) > scaled_zero {
             // don't return the analytic object
@@ -919,6 +1024,16 @@ impl BSplineCurve {
         let mut breaks = Vec::new();
         let joined = Self::join(segments, senses, Some(&mut breaks))?;
         Ok((joined, breaks))
+    }
+
+    /// Whether a segment ending at `last` and one starting at `first` are end to end as
+    /// [`BSplineCurve::create_by_joining`] requires: no further apart than
+    /// `1000 * sqrt(SM_EFF_ZERO) * (1 + max|last|)`. A caller that chains pieces for the
+    /// join tests them with this, so it never hands the join a pair it refuses.
+    pub(crate) fn ends_meet_for_join(last: Point3, first: Point3) -> bool {
+        let scaled_zero = EFF_ZERO_SQRT * 1000.0 * (1.0 + last.max_dimension());
+        // (written so a NaN distance does not meet)
+        last.distance(first) <= scaled_zero
     }
 
     /// `CreateByJoining`, recording the segments' breaks in `breaks` when asked.
@@ -1088,8 +1203,7 @@ impl BSplineCurve {
                 }
             }
             // Make sure end-points are the same
-            let scaled_zero = EFF_ZERO_SQRT * 1000.0 * (1.0 + last_point.max_dimension());
-            if last_point.distance(first_pt) > scaled_zero {
+            if !Self::ends_meet_for_join(last_point, first_pt) {
                 return Err(invalid(OP_JOIN, "segments not end to end"));
             }
 
@@ -1100,7 +1214,7 @@ impl BSplineCurve {
                     if last_weight.abs() < EFF_ZERO || w0.abs() < EFF_ZERO {
                         return Err(SolidError::b_spline(
                             OP_JOIN,
-                            BSplineFailure::Failed("an end weight of the joined curves is zero"),
+                            BSplineFailure::JoinEndWeightZero,
                         ));
                     }
 
@@ -1194,11 +1308,9 @@ impl BSplineCurve {
     /// (`CreateSimpleOffset`). Arcs in the offset plane are offset exactly (a radius
     /// below the tolerance gives a point curve).
     ///
-    /// Upstream passes `match_parameterization` in `ApproximateCurve`'s
-    /// `bOptCreateAnalytics` slot and `FALSE` for parameterisation matching (WR-37);
-    /// set [`crate::kernel::UpstreamFixes::bspline_simple_offset_matches_parameterization`]
-    /// on `k.fixes` to pass `false` for analytic arc creation there and forward
-    /// `match_parameterization` in its own slot.
+    /// `match_parameterization` is forwarded to `ApproximateCurve` in its own slot, with
+    /// `false` for analytic arc creation (not upstream, WR-37: upstream passes it in the
+    /// `bOptCreateAnalytics` slot and `FALSE` for parameterisation matching).
     ///
     /// # Errors
     ///
@@ -1267,12 +1379,9 @@ impl BSplineCurve {
                 if radius < 0.0 {
                     radius *= -1.0;
                     let (origin, x_axis, y_axis) = frame.canonical();
-                    // (status ignored upstream; passed on with the opt-in
-                    // `query_statuses_pass_on`, tangency-labs/smlib 8843967)
-                    let r = frame.set_canonical(origin, -x_axis, -y_axis);
-                    if k.fixes.query_statuses_pass_on {
-                        r?;
-                    }
+                    // (status ignored upstream; passed on as the fork,
+                    // tangency-labs/smlib 8843967)
+                    frame.set_canonical(origin, -x_axis, -y_axis)?;
                 }
                 if radius < approx_tol_3d {
                     // Offset is a degenerate curve.
@@ -1504,17 +1613,19 @@ impl BSplineCurve {
             return curve_is_degenerate(k, self, tol3d, interval);
         }
 
-        // ensure existence of m_pNurb (a plain B-spline cannot make one; with the opt-in
-        // `query_statuses_pass_on` a curve without one is not shown degenerate,
-        // tangency-labs/smlib 8843967)
+        // ensure existence of m_pNurb (a plain B-spline cannot make one; a curve without
+        // one is not shown degenerate, as the fork, tangency-labs/smlib 8843967)
         let cur = match self.nurb_ref() {
-            Err(e) if k.fixes.query_statuses_pass_on && !e.is_unported_or_cancelled() => {
-                return Ok(false)
-            }
+            Err(e) if !e.is_unported_or_cancelled() => return Ok(false),
             r => r?,
         };
 
         // pass the call along
+        if let Some(work) = k.context.proof_work() {
+            if !work.charge(self.proof_degenerate_work()) {
+                return Err(work.stopped("b_spline_curve::is_degenerate"));
+            }
+        }
         is_ncrv_degenerate(cur, tol3d)
     }
 
@@ -1728,7 +1839,10 @@ impl BSplineCurve {
         if other_pts.len() != our_pts.len() {
             return Err(SolidError::b_spline(
                 OP_MATCH,
-                BSplineFailure::Failed("the curves have different numbers of control points"),
+                BSplineFailure::ControlPointCountsDiffer {
+                    ours: our_pts.len(),
+                    theirs: other_pts.len(),
+                },
             ));
         }
 
@@ -1757,7 +1871,10 @@ impl BSplineCurve {
         if new_degree < degree {
             return Err(SolidError::b_spline(
                 OP_ELEVATE,
-                BSplineFailure::Failed("the new degree is below the current one"),
+                BSplineFailure::DegreeBelowCurrent {
+                    given: new_degree,
+                    current: degree,
+                },
             ));
         }
         if new_degree == degree {
@@ -1840,7 +1957,10 @@ impl BSplineCurve {
         if index >= pw.len() {
             return Err(SolidError::b_spline(
                 OP_SET_CP,
-                BSplineFailure::Failed("the control point index is past the last control point"),
+                BSplineFailure::ControlPointIndex {
+                    index,
+                    count: pw.len(),
+                },
             ));
         }
 
@@ -1865,17 +1985,14 @@ impl BSplineCurve {
         }
 
         let rational = pw.first().is_some_and(|c| c.w != NOW);
-        let cpt = pw.get_mut(index).ok_or_else(|| {
-            SolidError::b_spline(
-                OP_SET_CP,
-                BSplineFailure::Failed("the control point index is past the last control point"),
-            )
-        })?;
-        cpt.x = control_point.x;
-        cpt.y = control_point.y;
-        cpt.z = control_point.z;
-        if rational {
-            cpt.w = weight;
+        // `index` is below `pw.len()` (checked above, and nothing since changes the count).
+        if let Some(cpt) = pw.get_mut(index) {
+            cpt.x = control_point.x;
+            cpt.y = control_point.y;
+            cpt.z = control_point.z;
+            if rational {
+                cpt.w = weight;
+            }
         }
         Ok(())
     }
@@ -1900,9 +2017,11 @@ impl BSplineCurve {
                 if !ivl.contains_value(param, tol) {
                     match self.create_extended_curve(param, ContinuityType::CInfinity, true) {
                         Ok(Some(ext)) if ext.nurb.is_some() => self.nurb = ext.nurb,
-                        Err(e @ (SolidError::Unported { .. } | SolidError::Cancelled { .. })) => {
-                            return Err(e)
-                        }
+                        Err(
+                            e @ (SolidError::Unported { .. }
+                            | SolidError::Cancelled { .. }
+                            | SolidError::OutOfFuel { .. }),
+                        ) => return Err(e),
                         _ => {}
                     }
                 }
@@ -2206,13 +2325,9 @@ mod tests {
     #[test]
     fn issue_2009_curve_without_nurb_is_not_shown_degenerate() {
         // tangency-labs/smlib 8843967 (SmBSplineCurve::IsDegenerate): no NURB form, no
-        // degeneracy shown (FALSE); the port without the fix fails, where upstream
-        // reads a NULL NURB. Discriminating.
+        // degeneracy shown (FALSE), where upstream reads a NULL NURB.
         let c = BSplineCurve::new(3);
-        let mut on = Kernel::default();
-        on.fixes.query_statuses_pass_on = true;
-        assert!(c.is_degenerate(&Kernel::default(), 1e-6, None).is_err());
-        assert!(!c.is_degenerate(&on, 1e-6, None).unwrap());
+        assert!(!c.is_degenerate(&Kernel::default(), 1e-6, None).unwrap());
     }
 
     #[test]
@@ -2252,7 +2367,14 @@ mod tests {
         let mut c = line(Point3::new(0.0, 0.0, 0.0), Point3::new(3.0, 0.0, 0.0));
         c.degree_elevate(3).unwrap();
         assert_eq!(c.degree().unwrap(), 3);
-        assert!(c.degree_elevate(2).is_err());
+        let e = c.degree_elevate(2).unwrap_err();
+        assert_cause(
+            &e,
+            BSplineFailure::DegreeBelowCurrent {
+                given: 2,
+                current: 3,
+            },
+        );
         let ivl = c.natural_interval();
         let r = c.reverse_parameterization(&ivl).unwrap();
         assert_eq!(r, ivl);
@@ -2336,14 +2458,43 @@ mod tests {
             c.control_points().unwrap()[1],
             CPoint::new(2.0, 2.0, 2.0, 2.0)
         );
-        assert!(c
+        let before = c.control_points().unwrap().to_vec();
+        let e = c
             .set_control_point(
-                ControlPointForm::NonRational,
+                ControlPointForm::EuclideanRational,
                 9,
                 Point3::new(0.0, 0.0, 0.0),
-                1.0
+                1.0,
             )
-            .is_err());
+            .unwrap_err();
+        assert_cause(&e, BSplineFailure::ControlPointIndex { index: 9, count: 5 });
+        // refused before any weight is touched
+        assert_eq!(c.control_points().unwrap(), &before[..]);
+    }
+
+    /// `e` is a B-spline failure with `cause`, keeping the status `SM_ERR` it had as a phrase
+    /// and the class the cause names.
+    fn assert_cause(e: &SolidError, cause: BSplineFailure) {
+        use crate::error::nurbs::NurbsFailure;
+        assert_eq!(
+            e.nurbs_failure(),
+            Some(&NurbsFailure::BSpline(cause)),
+            "{e:?}"
+        );
+        assert_eq!(e.upstream_status(), Some(crate::error::SM_ERR), "{e:?}");
+        assert_eq!(e.kind(), cause.kind(), "{e:?}");
+    }
+
+    #[test]
+    fn match_weights_takes_curves_with_as_many_control_points() {
+        let mut c = cubic();
+        let other = line(Point3::new(0.0, 0.0, 0.0), Point3::new(3.0, 0.0, 0.0));
+        let e = c.match_weights(&other).unwrap_err();
+        assert_cause(
+            &e,
+            BSplineFailure::ControlPointCountsDiffer { ours: 5, theirs: 2 },
+        );
+        assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -2378,6 +2529,50 @@ mod tests {
             panic!("expected a line");
         };
         assert_eq!(a.evaluate_point(1.0), Point3::new(2.0, 0.0, 0.0));
+    }
+
+    /// A half circle taken ten lengths out each way goes round about ten and a half times. It
+    /// is no circular arc: the analytic arc of it would end where its last partial turn ends,
+    /// and a point of the circle off that arc would have no solution on a curve that passes
+    /// through it every turn (a thickened half disc lost the quarter at one end of its edge).
+    /// The half circle itself keeps its arc.
+    #[test]
+    fn a_curve_that_goes_round_more_than_once_is_no_analytic_arc() {
+        let k = Kernel::default();
+        let half = Ellipse::new(
+            &k,
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Extent1d::from_min_max(0.0, 180.0),
+            5.0,
+            5.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap()
+        .base()
+        .clone();
+        let ivl = half.natural_interval();
+        assert!(matches!(
+            half.create_analytic_curve(&k, &ivl).unwrap(),
+            Some(AnalyticCurve::Circle(_))
+        ));
+
+        let out = half
+            .create_extended_curve(ivl.min() - 10.0 * ivl.length(), ContinuityType::G1G2, true)
+            .unwrap()
+            .unwrap()
+            .create_extended_curve(ivl.max() + 10.0 * ivl.length(), ContinuityType::G1G2, true)
+            .unwrap()
+            .unwrap();
+        let wide = out.natural_interval();
+        assert!(out.create_analytic_curve(&k, &wide).unwrap().is_none());
+        // a whole turn of it is still a circle
+        let turn = Extent1d::from_min_max(0.0, 2.0);
+        assert!(matches!(
+            out.create_analytic_curve(&k, &turn).unwrap(),
+            Some(AnalyticCurve::Circle(_))
+        ));
     }
 
     #[test]
@@ -2430,108 +2625,154 @@ mod tests {
     }
 
     #[test]
-    fn wr37_bspline_simple_offset_matches_parameterization_when_opted_in() {
+    fn wr37_bspline_simple_offset_matches_parameterization() {
         let c = wr37_nonuniform_planar_cubic();
-        let k_def = Kernel::default();
-        let mut k_fix = Kernel::default();
-        k_fix.fixes.bspline_simple_offset_matches_parameterization = true;
+        let k = Kernel::default();
 
         let tol = 1e-4;
         let normal = Vec3::Z;
         let dist = 0.5;
 
-        let (min_cont, _) = c.calculate_continuities(&k_def, ANG_TOL_DEG).unwrap();
+        let (min_cont, _) = c.calculate_continuities(&k, ANG_TOL_DEG).unwrap();
         assert!((min_cont as i32) > (ContinuityType::C0 as i32));
-        assert!(curve_is_arc(&k_def, &c, 11, tol / 100.0).unwrap().is_none());
+        assert!(curve_is_arc(&k, &c, 11, tol / 100.0).unwrap().is_none());
 
-        let r_def = c.create_simple_offset(&k_def, tol, normal, dist, true);
-        let r_fix = c.create_simple_offset(&k_fix, tol, normal, dist, true);
-        let (off_def, gap_def) = r_def.unwrap();
-        let (off_fix, gap_fix) = r_fix.unwrap();
-        assert!(gap_def <= tol);
-        assert!(gap_fix <= tol);
+        let (off, gap) = c.create_simple_offset(&k, tol, normal, dist, true).unwrap();
+        assert!(gap <= tol);
 
-        // Default (WR-37): match_parameterization is dropped, so [0, 0.5] passes as one
-        // Hermite span on the straight y = -dist locus despite > 0.2 parametric drift.
-        let p_def = off_def.evaluate_point(0.25).unwrap();
+        // The parameterization is matched across the natural interval [0, 1] (WR-37:
+        // upstream drops it and passes [0, 0.5] as one Hermite span on the straight
+        // y = -dist locus, more than 0.1 from the offset point at t = 0.25).
+        assert_eq!(off.form(), BSplineCurveForm::Unspecified);
         let p_exact = wr37_exact_offset_point(&c, 0.25, normal, dist);
-        assert!((p_def.y + dist).abs() < 1e-12 && p_def.z.abs() < 1e-12);
-        assert!(p_def.distance(p_exact) > 0.1);
-
-        // Opt-in: parameterization is matched across the natural interval [0, 1].
-        assert_eq!(off_fix.form(), BSplineCurveForm::Unspecified);
-        let n_def = off_def.number_control_points().unwrap();
-        let n_fix = off_fix.number_control_points().unwrap();
-        assert!(n_fix > n_def);
-        let p_fix_quarter = off_fix.evaluate_point(0.25).unwrap();
-        assert!(p_fix_quarter.distance(p_exact) <= tol);
+        assert!(off.evaluate_point(0.25).unwrap().distance(p_exact) <= tol);
         for i in 0_u32..=100 {
             let t = f64::from(i) / 100.0;
-            let p_fix = off_fix.evaluate_point(t).unwrap();
+            let p = off.evaluate_point(t).unwrap();
             let p_ref = wr37_exact_offset_point(&c, t, normal, dist);
-            assert!(p_fix.distance(p_ref) <= 1.5 * tol);
+            assert!(p.distance(p_ref) <= 1.5 * tol);
+        }
+    }
+
+    /// Without `match_parameterization` the call is upstream's (`bOptCreateAnalytics` and
+    /// matching both `false`, as upstream passes them for `false`): the offset lies within
+    /// the tolerance of the exact offset locus, though not at matching parameters.
+    #[test]
+    fn wr37_bspline_simple_offset_unmatched_lies_on_the_offset() {
+        let c = wr37_nonuniform_planar_cubic();
+        let k = Kernel::default();
+        let tol = 1e-4;
+        let (dist, normal) = (0.5, Vec3::Z);
+        let (off, gap) = c
+            .create_simple_offset(&k, tol, normal, dist, false)
+            .unwrap();
+        assert!(gap <= tol);
+        // the exact offset locus as a polyline of 10 000 chords (each under 0.004 long:
+        // the cubic's speed is at most 36, its control polygon's first leg over 0.1), whose
+        // sag is far below the tolerance
+        let locus: Vec<Point3> = (0_u32..=10_000)
+            .map(|i| wr37_exact_offset_point(&c, f64::from(i) / 10_000.0, normal, dist))
+            .collect();
+        let to_chord = |p: Point3, a: Point3, b: Point3| {
+            let ab = b - a;
+            let s = ((p - a).dot(ab) / ab.dot(ab)).clamp(0.0, 1.0);
+            p.distance(a + s * ab)
+        };
+        for i in 0_u32..=100 {
+            let p = off.evaluate_point(f64::from(i) / 100.0).unwrap();
+            let d = locus
+                .windows(2)
+                .map(|w| to_chord(p, w[0], w[1]))
+                .fold(f64::INFINITY, f64::min);
+            assert!(d <= 1.5 * tol, "t = {}: {d}", f64::from(i) / 100.0);
         }
     }
 
     #[test]
-    fn wr37_bspline_simple_offset_unmatched_mode_unchanged_by_opt_in() {
-        let c = wr37_nonuniform_planar_cubic();
-        let k_def = Kernel::default();
-        let mut k_fix = Kernel::default();
-        k_fix.fixes.bspline_simple_offset_matches_parameterization = true;
-
-        let tol = 1e-4;
-        let r_def = c.create_simple_offset(&k_def, tol, Vec3::Z, 0.5, false);
-        let r_fix = c.create_simple_offset(&k_fix, tol, Vec3::Z, 0.5, false);
-        let (off_def, gap_def) = r_def.unwrap();
-        let (off_fix, gap_fix) = r_fix.unwrap();
-        assert_eq!(gap_def.to_bits(), gap_fix.to_bits());
-        assert!(off_def.approx_eq(&off_fix));
-        assert_eq!(off_def.canonical().unwrap(), off_fix.canonical().unwrap());
-    }
-
-    #[test]
     fn wr37_linear_bspline_and_ellipse_simple_offset_with_match_parameterization() {
-        let k_def = Kernel::default();
-        let mut k_fix = Kernel::default();
-        k_fix.fixes.bspline_simple_offset_matches_parameterization = true;
+        let k = Kernel::default();
         let tol = 1e-4;
 
-        // A linear B-spline produces a single-span cubic Hermite B-spline (not an arc)
-        // under both default (bOptCreateAnalytics = true) and opt-in (false).
+        // A linear B-spline produces a single-span cubic Hermite B-spline (not an arc).
         let l = line(Point3::new(0.0, 0.0, 0.0), Point3::new(4.0, 0.0, 0.0));
         assert_eq!(l.form(), BSplineCurveForm::PolylineForm);
-        let rl_def = l.create_simple_offset(&k_def, tol, Vec3::Z, 1.0, true);
-        let rl_fix = l.create_simple_offset(&k_fix, tol, Vec3::Z, 1.0, true);
-        let (l_def, l_gap_def) = rl_def.unwrap();
-        let (l_fix, l_gap_fix) = rl_fix.unwrap();
-        assert_eq!(l_gap_def, 0.0);
-        assert_eq!(l_gap_fix, 0.0);
-        assert_eq!(l_def.form(), BSplineCurveForm::Unspecified);
-        assert_eq!(l_fix.form(), BSplineCurveForm::Unspecified);
-        assert_eq!(l_fix.degree().unwrap(), 3);
-        assert_eq!(l_fix.number_control_points().unwrap(), 4);
-        assert!(l_def.approx_eq(&l_fix));
+        let (l_off, l_gap) = l.create_simple_offset(&k, tol, Vec3::Z, 1.0, true).unwrap();
+        assert_eq!(l_gap, 0.0);
+        assert_eq!(l_off.form(), BSplineCurveForm::Unspecified);
+        assert_eq!(l_off.degree().unwrap(), 3);
+        assert_eq!(l_off.number_control_points().unwrap(), 4);
         for i in 0_u32..=4 {
             let t = f64::from(i) / 4.0;
             let expected = Point3::new(4.0 * t, -1.0, 0.0);
-            assert!(l_fix.evaluate_point(t).unwrap().distance(expected) < 1e-12);
+            assert!(l_off.evaluate_point(t).unwrap().distance(expected) < 1e-12);
         }
 
         // Non-circular Ellipse::create_simple_offset delegates to BSplineCurve.
         let frame = Axis2Placement::IDENTITY;
         let deg_ivl = Extent1d::from_min_max(0.0, 180.0);
-        let ell = Ellipse::create_canonical(&k_fix, &frame, 6.0, 1.0, Some(&deg_ivl), None);
+        let ell = Ellipse::create_canonical(&k, &frame, 6.0, 1.0, Some(&deg_ivl), None);
         let ell = ell.unwrap();
-        let r_ell = ell.create_simple_offset(&k_fix, tol, Vec3::Z, 0.25, true);
+        let r_ell = ell.create_simple_offset(&k, tol, Vec3::Z, 0.25, true);
         let (ell_off, ell_gap) = r_ell.unwrap();
         assert!(ell_gap <= tol);
         let ivl = ell.base().natural_interval();
         for i in 0_u32..=40 {
             let t = ivl.evaluate(f64::from(i) / 40.0);
-            let p_off = ell_off.evaluate_point(&k_fix, t).unwrap();
+            let p_off = ell_off.evaluate_point(&k, t).unwrap();
             let p_ref = wr37_exact_offset_point(ell.base(), t, Vec3::Z, 0.25);
             assert!(p_off.distance(p_ref) <= 2.0 * tol);
         }
+    }
+
+    #[test]
+    fn nonrational_segment_recognition_debits_only_the_branch_it_runs() {
+        use crate::geom::context::ProofWork;
+        let source = line(Point3::ZERO, Point3::new(2.0, 0.0, 0.0));
+        let interval = source.natural_interval();
+        let mut query = Kernel::default();
+        // The actual path has three native Point calls (1305 each for p1/K4),
+        // 512 setup,522 direct-control IsLine and two125 Line evaluations:5199.
+        // The old nine-D1 reservation alone exceeds19000, so8192 separates
+        // actual branch work without changing the operation's2M allowance.
+        let work = ProofWork::new(8192);
+        query.context.set_proof_work(Some(work.clone()));
+        let analytic = source
+            .create_analytic_curve(&query, &interval)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(analytic, AnalyticCurve::Line(_)));
+        assert!(!work.is_disabled());
+        assert_eq!(
+            analytic.evaluate_point(interval.min()).unwrap(),
+            Point3::ZERO
+        );
+        assert_eq!(
+            analytic.evaluate_point(interval.max()).unwrap(),
+            Point3::new(2.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn rational_segment_recognition_keeps_the_sampled_work_reservation() {
+        use crate::geom::context::ProofWork;
+        let raw = Curve::new(
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, 1.0),
+                CPoint::new(2.0, 0.0, 0.0, 2.0),
+            ],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let source = BSplineCurve::from_nurb(raw, 3, false);
+        assert!(source.is_rational().unwrap());
+        let mut query = Kernel::default();
+        let work = ProofWork::new(8192);
+        query.context.set_proof_work(Some(work.clone()));
+        assert!(matches!(
+            source.create_analytic_curve(&query, &source.natural_interval()),
+            Err(SolidError::OutOfFuel { .. })
+        ));
+        assert!(work.is_disabled());
     }
 }

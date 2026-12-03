@@ -1,0 +1,20 @@
+{
+  "en": {
+    "ui.auto_sections_report.unavailable": "Not available",
+    "ui.auto_sections_report.unmeasured": "Not measured",
+    "ui.auto_sections_report.maximum": "Maximum fit error",
+    "ui.auto_sections_report.rms": "RMS fit error",
+    "ui.auto_sections_report.samples": "Sampled section points",
+    "ui.auto_sections_report.total_curves": "Total fitted curves",
+    "ui.auto_sections_report.line": "Line",
+    "ui.auto_sections_report.circle": "Circle",
+    "ui.auto_sections_report.arc": "Arc",
+    "ui.auto_sections_report.spline": "Spline",
+    "ui.auto_sections_report.metric_help": "Reported errors measure the source section data, not deviation across the entire scan. Gaps and added closing edges have no source data.",
+    "ui.auto_sections_report.metric": "Fitting metric: {metric}",
+    "ui.auto_sections_report.station": "{name} · Offset {offset}",
+    "ui.auto_sections_report.errors": "Maximum {maximum} · RMS {rms}",
+    "ui.auto_sections_report.curves": "Curves {curves} · Families: {families}",
+    "ui.auto_sections_report.contours": "Samples {samples} · Closed profiles {closed} · Added closing edges {closing}"
+  }
+}

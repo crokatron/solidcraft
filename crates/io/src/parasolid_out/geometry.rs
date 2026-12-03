@@ -10,7 +10,7 @@
 //! or map their pcurves; source analytic UVs cannot be copied verbatim.
 use super::{Field as F, Writer, unsupported};
 use crate::Result;
-use solidcore_record::brep::{Curve, Frame, Surface};
+use solidcraft_kernel::api::record::brep::{Curve, Frame, Surface};
 
 fn mm(p: [f64; 3]) -> [f64; 3] {
     p.map(|x| x / 1000.)
@@ -136,6 +136,7 @@ pub(super) fn surface(w: &mut Writer, id: usize, owner: usize, surface: &Surface
         Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
             surface_nurbs(w, id, owner, u_knots, v_knots, homogeneous.iter().map(|row| row.iter().map(|p| p.to_vec()).collect()).collect(), true)
         }
+        Surface::Blend { .. } | Surface::Sweep { .. } => Err(unsupported("procedural blend or sweep requires its exact NURBS surface form")),
         Surface::BallPatch { .. } => Err(unsupported("ball patch requires its exact NURBS surface form")),
         Surface::PlacedRevolution { .. } => Err(unsupported("placed revolution requires its exact NURBS surface form")),
     }
@@ -290,8 +291,15 @@ pub(super) fn line_domain(w: &mut Writer, id: usize, owner: usize, start: [f64; 
 
 /// Parameter-space B-curve. Only its coordinates are mapped; its knot parameter
 /// remains the spatial edge parameter. Rational offsets are multiplied by w.
-pub(super) fn pcurve(w: &mut Writer, id: usize, owner: usize, c: &solidcore_record::brep::Curve2, scale: [f64; 2], offset: [f64; 2]) -> Result<()> {
-    use solidcore_record::brep::Curve2;
+pub(super) fn pcurve(
+    w: &mut Writer,
+    id: usize,
+    owner: usize,
+    c: &solidcraft_kernel::api::record::brep::Curve2,
+    scale: [f64; 2],
+    offset: [f64; 2],
+) -> Result<()> {
+    use solidcraft_kernel::api::record::brep::Curve2;
     finite(scale.into_iter().chain(offset))?;
     if scale.contains(&0.) {
         return Err(unsupported("pcurve coordinate map is singular"));

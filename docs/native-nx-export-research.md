@@ -14,7 +14,13 @@ The public [cadmpeg NX format notes](https://github.com/cadmpeg/cadmpeg/blob/mai
 
 Target **one new part containing one exact, nonparametric imported solid**, with fixed units, stable identity and a standard coordinate system. Exclude assembly references, editable feature history, sketches, expressions and display assets initially. This is a proposed smallest useful target, not a claim that the necessary record set is already known.
 
-Completion requires a newly generated `.prt` to open as native geometry in NX, preserve its dimensions and topology, save successfully, and reopen. The writer itself must remain independent of NX. Under the current prohibition on NX automation, that acceptance evidence would need a separate permitted/manual validation step; local parser success alone cannot establish it.
+Completion requires a newly generated `.prt` to open as native geometry in NX, preserve its dimensions and topology, save successfully, and reopen. The writer itself must remain independent of NX. Local parser success alone cannot establish native acceptance. The fork owner explicitly authorized NX MCP bridge verification of independently authored diagnostic files on 2026-12-03; this bounded interoperability check does not use commercial geometry as expected test data or make NX a writer dependency.
+
+## Diagnostic results, 2026-12-03
+
+Two independently authored 10 mm cube probes passed the local reader but failed manual NX opening with a checksum mismatch. Probe 02 corrected an evidenced header offset and still failed. A subsequent NX MCP bridge open of the identical second file returned `NX_VERIFICATION_FAILED`; read-back showed zero loaded parts. Neither probe is a qualified native export, and the application export guard remains in place.
+
+The prototype lacks the indexed geometry-stream framing observed in authorized reference files. Its compressed stream's Adler-32 check is valid, but the location, algorithm and coverage of NX's reported checksum remain unestablished. The observed terminal fingerprint must not be labelled the failing checksum without evidence. Further probes require a demonstrated structural correction rather than speculative checksum constants.
 
 ## Missing work and evidence
 

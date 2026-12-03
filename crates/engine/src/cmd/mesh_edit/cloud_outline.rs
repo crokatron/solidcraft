@@ -1,7 +1,6 @@
 use super::*;
-use solidcore_record::{Plane, Vec2};
 use solidcraft_doc::PlaneRef;
-use solidcraft_geom::{PlaneGeom, Vec3Geom};
+use solidcraft_kernel::api::record::{Plane, Vec2};
 use solidcraft_sketch::{CurveKind, Sketch};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -128,24 +127,24 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         cloud_copy::CloudKey::Name(n) => n,
     };
     let c = cloud_copy::visible(s, &key, ID)?;
-    let origin = Vec3::new(a.origin[0], a.origin[1], a.origin[2]);
-    let n = Vec3::new(a.normal[0], a.normal[1], a.normal[2]).normalized().ok_or_else(|| bad(ID, "normal has zero length"))?;
-    let plane = Plane::from_normal(origin, n).ok_or_else(|| bad(ID, "invalid section plane"))?;
+    let frame = solidcraft_kernel::scan_edit_geometry::cloud_plane(a.origin, a.normal).map_err(|e| bad(ID, e))?;
+    let point = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let plane = Plane { origin: point(frame.origin), x: point(frame.x), y: point(frame.y) };
     let mut cells = BTreeSet::new();
     let mut points = 0;
     {
         let shown = cloud_copy::shown(c);
         for i in 0..c.len() {
             let p = c.world_point(i).ok_or_else(|| bad(ID, "invalid source point"))?;
-            if (p - origin).dot(n).abs() > a.thickness / 2. || !shown(i, p) {
+            let Some(cell) =
+                solidcraft_kernel::scan_edit_geometry::cloud_cell(&frame, [p.x, p.y, p.z], a.thickness, a.resolution).map_err(|e| bad(ID, e))?
+            else {
+                continue;
+            };
+            if !shown(i, p) {
                 continue;
             }
-            let q = plane.to_local(p);
-            let (x, y) = ((q.x / a.resolution).floor(), (q.y / a.resolution).floor());
-            if x.abs() > 1e9 || y.abs() > 1e9 {
-                return Err(bad(ID, "point grid outside supported range; move the plane origin closer or enlarge cells"));
-            }
-            cells.insert((x as i32, y as i32));
+            cells.insert(cell);
             points += 1;
             if cells.len() > 1_000_000 {
                 return Err(bad(ID, "over one million occupied cells; use larger cells or a thinner slab"));

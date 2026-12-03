@@ -4,11 +4,12 @@ use crate::{
     viewport::{Hit, Proj},
 };
 use egui::{Context, Id, Pos2, Stroke};
-use solidcore_record::Vec3;
 use solidcraft_engine::{
     doc::Mat,
     geometry_snap::{GeometryKind, GeometryPick, GeometrySnap, SnapMode},
 };
+use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::manipulation_geometry as mg;
 
 #[derive(Clone)]
 struct Inferred {
@@ -89,15 +90,15 @@ pub fn handle_click(ctx: &Context, h: gizmo::Handle) {
         && s.last_axis_click == Some(axis)
         && ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary))
     {
-        if let Some(direction) = move_handles::axes(&s.frame).get(axis) {
-            if let Ok(next) = solidcraft_engine::geometry_snap::align_axis(&s.frame, axis, [direction.x, direction.y, direction.z], true) {
-                s.selected_axis = axis;
-                s.result = Some(next);
-                s.request = None;
-                s.error = None;
-                s.last_axis_click = None;
-                put(ctx, s);
-            }
+        if let Some(direction) = move_handles::axes(&s.frame).get(axis)
+            && let Ok(next) = solidcraft_engine::geometry_snap::align_axis(&s.frame, axis, [direction.x, direction.y, direction.z], true)
+        {
+            s.selected_axis = axis;
+            s.result = Some(next);
+            s.request = None;
+            s.error = None;
+            s.last_axis_click = None;
+            put(ctx, s);
         }
         return;
     }
@@ -188,7 +189,12 @@ pub fn rows(_app: &SolveApp, ui: &mut egui::Ui, owner: &str, frame: &mut Mat) ->
         s.error = None;
     }
     ui.horizontal_wrapped(|ui| {
-        let r = ui.selectable_label(s.request == Some(None), solidcraft_ui_text::tr("move.snap.origin"));
+        let r = crate::ui_kit::choice_chip(
+            ui,
+            solidcraft_ui_text::tr("move.snap.origin"),
+            solidcraft_ui_text::tr("move.snap.origin"),
+            s.request == Some(None),
+        );
         crate::scenario::publish_handle("move-snap:origin", r.rect.center());
         if r.clicked() {
             s.request = Some(None);
@@ -196,7 +202,7 @@ pub fn rows(_app: &SolveApp, ui: &mut egui::Ui, owner: &str, frame: &mut Mat) ->
             s.error = None;
         }
         for (i, label) in ["move.snap.axis_x", "move.snap.axis_y", "move.snap.axis_z"].iter().enumerate() {
-            let r = ui.selectable_label(s.request == Some(Some(i)), solidcraft_ui_text::tr(label));
+            let r = crate::ui_kit::choice_chip(ui, solidcraft_ui_text::tr(*label), solidcraft_ui_text::tr(*label), s.request == Some(Some(i)));
             crate::scenario::publish_handle(&format!("move-snap:axis:{i}"), r.rect.center());
             if r.clicked() {
                 s.request = Some(Some(i));
@@ -208,7 +214,7 @@ pub fn rows(_app: &SolveApp, ui: &mut egui::Ui, owner: &str, frame: &mut Mat) ->
     });
     let mut flipped = false;
     ui.horizontal(|ui| {
-        let r = ui.button(solidcraft_ui_text::tr("move.snap.flip"));
+        let r = crate::ui_kit::button(ui, solidcraft_ui_text::tr("move.snap.flip"), crate::ui_kit::Button::Normal);
         crate::scenario::publish_handle("move-snap:flip", r.rect.center());
         if r.clicked() {
             let axis = s.selected_axis;
@@ -220,7 +226,7 @@ pub fn rows(_app: &SolveApp, ui: &mut egui::Ui, owner: &str, frame: &mut Mat) ->
             }
         }
         if s.request.is_some() {
-            let r = ui.button(solidcraft_ui_text::tr("move.snap.cancel"));
+            let r = crate::ui_kit::button(ui, solidcraft_ui_text::tr("move.snap.cancel"), crate::ui_kit::Button::Normal);
             crate::scenario::publish_handle("move-snap:cancel", r.rect.center());
             if r.clicked() {
                 s.request = None;
@@ -315,8 +321,8 @@ pub fn viewport(app: &SolveApp, ui: &egui::Ui, proj: &Proj, pos: Option<Pos2>, i
     };
     // A triad handle wins over geometry and inferred markers underneath it. Keep the
     // pending pick while hovering the triad so another axis can be selected directly.
-    let triad = app.dialog.as_ref().and_then(|d| crate::dialogs_move::triad(app, d)).or_else(|| crate::browser::occurrence_triad_model(app));
-    if (s.request.is_some() || !inference) && triad.as_ref().is_some_and(|t| gizmo::contains_pointer(proj, t, pos)) {
+    let triad = app.dialog.as_ref().and_then(|d| crate::dialogs_move::triad(app, d));
+    if triad.as_ref().is_some_and(|t| gizmo::contains_pointer(proj, t, pos)) {
         s.hovering_marker = false;
         s.marker = None;
         put(ui.ctx(), s);
@@ -413,7 +419,7 @@ pub fn viewport(app: &SolveApp, ui: &egui::Ui, proj: &Proj, pos: Option<Pos2>, i
                         continue;
                     }
                     if let Some(at) = proj.to_screen(Vec3::new(snap.point[0], snap.point[1], snap.point[2])) {
-                        let distance = at.distance(pos);
+                        let distance = mg::screen_distance([f64::from(at.x), f64::from(at.y)], [f64::from(pos.x), f64::from(pos.y)]) as f32;
                         // Explicit modes may choose a centre away from the hovered edge.
                         let score = if s.mode == 0 && distance > 16. {
                             continue;
@@ -507,7 +513,10 @@ fn inferred_viewport(
             .iter()
             .rev()
             .filter(|p| !axis || p.snap.direction.is_some())
-            .filter_map(|p| proj.to_screen(Vec3::new(p.snap.point[0], p.snap.point[1], p.snap.point[2])).map(|at| (at.distance(pos), p.snap.clone())))
+            .filter_map(|p| {
+                proj.to_screen(Vec3::new(p.snap.point[0], p.snap.point[1], p.snap.point[2]))
+                    .map(|at| (mg::screen_distance([f64::from(at.x), f64::from(at.y)], [f64::from(pos.x), f64::from(pos.y)]) as f32, p.snap.clone()))
+            })
             .filter(|(d, _)| *d <= 14.)
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, p)| p)
@@ -629,24 +638,18 @@ pub fn paint(ctx: &Context, painter: &egui::Painter, proj: &Proj) {
         }
     }
     if s.request.is_some() && s.first.is_some() {
-        if let Some(first) = &s.first_marker {
-            if let Some(at) = proj.to_screen(Vec3::new(first.point[0], first.point[1], first.point[2])) {
-                painter.circle_stroke(at, 6., Stroke::new(2., tk.surface_ink));
-                painter.text(
-                    at + egui::vec2(10., 10.),
-                    egui::Align2::LEFT_TOP,
-                    &first.label,
-                    egui::FontId::proportional(tk.font_small),
-                    tk.surface_ink,
-                );
-            }
+        if let Some(first) = &s.first_marker
+            && let Some(at) = proj.to_screen(Vec3::new(first.point[0], first.point[1], first.point[2]))
+        {
+            painter.circle_stroke(at, 6., Stroke::new(2., tk.surface_ink));
+            painter.text(at + egui::vec2(10., 10.), egui::Align2::LEFT_TOP, &first.label, egui::FontId::proportional(tk.font_small), tk.surface_ink);
         }
-        if let Some(corner) = &s.marker {
-            if let Some(end) = proj.to_screen(Vec3::new(corner.point[0], corner.point[1], corner.point[2])) {
-                for mark in [&s.first_marker, &s.second_marker].into_iter().flatten() {
-                    if let Some(start) = proj.to_screen(Vec3::new(mark.point[0], mark.point[1], mark.point[2])) {
-                        painter.line_segment([start, end], Stroke::new(1.5, tk.surface_ink));
-                    }
+        if let Some(corner) = &s.marker
+            && let Some(end) = proj.to_screen(Vec3::new(corner.point[0], corner.point[1], corner.point[2]))
+        {
+            for mark in [&s.first_marker, &s.second_marker].into_iter().flatten() {
+                if let Some(start) = proj.to_screen(Vec3::new(mark.point[0], mark.point[1], mark.point[2])) {
+                    painter.line_segment([start, end], Stroke::new(1.5, tk.surface_ink));
                 }
             }
         }

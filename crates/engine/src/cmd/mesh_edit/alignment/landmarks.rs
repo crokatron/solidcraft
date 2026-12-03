@@ -31,42 +31,20 @@ fn triple(raw: [[f64; 3]; 3], id: &str) -> Result<[Vec3; 3]> {
 }
 /// Columns are the X direction, in-plane Y and their right-handed normal. Reject a
 /// nearly collinear triple relative to its longest edge before any source edit.
-fn basis([o, a, b]: [Vec3; 3], id: &str) -> Result<Mat> {
-    let length = (a - o).len().max((b - o).len()).max((b - a).len());
-    let cross = (a - o).cross(b - o);
-    if length <= 1e-9 || cross.len() <= 1e-8 * length * length {
-        return Err(bad(id, "pick three distinct, noncollinear landmarks"));
-    }
-    let x = (a - o) / (a - o).len();
-    let z = cross / cross.len();
-    let y = z.cross(x);
-    Ok([[x.x, x.y, x.z, 0.], [y.x, y.y, y.z, 0.], [z.x, z.y, z.z, 0.], [o.x, o.y, o.z, 1.]])
+#[cfg(test)]
+fn basis(points: [Vec3; 3], id: &str) -> Result<Mat> {
+    solidcraft_kernel::scan_edit_geometry::landmark_frame(points.map(|p| [p.x, p.y, p.z])).map_err(|e| bad(id, e))
 }
 
 fn error(points: [Vec3; 3], targets: [Vec3; 3], m: &Mat) -> f64 {
-    (points.into_iter().zip(targets).map(|(a, b)| (apply_point(m, a) - b).len2()).sum::<f64>() / 3.).sqrt()
+    solidcraft_kernel::scan_edit_geometry::landmark_error(points.map(|p| [p.x, p.y, p.z]), targets.map(|p| [p.x, p.y, p.z]), m)
+        .unwrap_or(f64::INFINITY)
 }
 
 /// Three noncollinear pairs span two planes. Map their oriented normals, then solve
 /// the remaining in-plane rotation by 2-D orthogonal Procrustes about each centroid.
 fn fit(points: [Vec3; 3], targets: [Vec3; 3], id: &str) -> Result<Mat> {
-    let mut a = basis(points, id)?;
-    let mut b = basis(targets, id)?;
-    for (frame, cloud) in [(&mut a, points), (&mut b, targets)] {
-        let center = (cloud[0] + cloud[1] + cloud[2]) / 3.;
-        frame[3] = [center.x, center.y, center.z, 1.];
-    }
-    let inv_a = mat_inverse(&a).ok_or_else(|| bad(id, "invalid moving coordinate frame"))?;
-    let inv_b = mat_inverse(&b).ok_or_else(|| bad(id, "invalid reference coordinate frame"))?;
-    let (mut dot, mut cross) = (0., 0.);
-    for (a, b) in points.into_iter().zip(targets) {
-        let p = apply_point(&inv_a, a);
-        let q = apply_point(&inv_b, b);
-        dot += p.x * q.x + p.y * q.y;
-        cross += p.x * q.y - p.y * q.x;
-    }
-    let spin = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, cross.atan2(dot));
-    Ok(mat_mul(&b, &mat_mul(&spin, &inv_a)))
+    solidcraft_kernel::scan_edit_geometry::landmark_fit(points.map(|p| [p.x, p.y, p.z]), targets.map(|p| [p.x, p.y, p.z])).map_err(|e| bad(id, e))
 }
 #[test]
 fn exact_and_noisy_landmarks_and_datum() {
@@ -110,14 +88,10 @@ pub(in crate::cmd::mesh_edit) fn datum(s: &mut Session, p: &Value) -> Result<Val
     let id = "mesh.align_datum";
     let args: Datum = parse(p, id)?;
     let points = triple([args.origin, args.x_point, args.xy_point], id)?;
-    let frame = basis(points, id)?;
-    let transform = mat_inverse(&frame).ok_or_else(|| bad(id, "invalid datum frame"))?;
-    let x = points[1] - points[0];
-    let other = points[2] - points[0];
-    let along = x / x.len();
-    let targets = [Vec3::ZERO, Vec3::new(x.len(), 0., 0.), Vec3::new(other.dot(along), other.cross(along).len(), 0.)];
-    let before = error(points, targets, &IDENTITY);
-    let after = error(points, targets, &transform);
+    let result = solidcraft_kernel::scan_edit_geometry::datum_align(points.map(|p| [p.x, p.y, p.z])).map_err(|e| bad(id, e))?;
+    let transform = result.transform;
+    let before = result.before;
+    let after = result.after;
     apply_world(s, id, &args.moving, &transform)?;
     Ok(json!(ResultData {
         moving: args.moving,
