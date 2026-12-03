@@ -15,6 +15,8 @@ use crate::layout::assembly_placement_prefix::MAGIC_VALUE;
 use crate::native::om::ObjectRecord;
 
 const ENTRY_NAME: &str = "/Root/UG_PART/UG_PART";
+const INHERITED_MATRIX_PREFIX: [u8; 6] = [0xf0, 0, 0x45, 1, 4, 1];
+const INHERITED_STATE_TAIL: [u8; 9] = [5, 1, 0xff, 3, 2, 0, 0xff, 0xff, 1];
 const ID_PREFIX: &str = "nx:assembly:placement#";
 const EPS_PLACEMENT_ROTATION: f64 = 1e-4;
 
@@ -95,6 +97,29 @@ impl TryFrom<AssemblyPlacementWire> for AssemblyPlacement {
     }
 }
 
+impl AssemblyPlacement {
+    /// Whether this frame is embedded in an inherited placement record.
+    pub(super) fn is_inherited(&self) -> bool {
+        inherited_frame_prefix(self.raw_frame.as_ref())
+    }
+
+    /// A complete inherited placement whose source record has a unique owner.
+    pub(super) fn is_bound_inherited_identity(&self) -> bool {
+        const IDENTITY: [f64; 12] = [
+            1., 0., 0., 0.,
+            0., 1., 0., 0.,
+            0., 0., 1., 0.,
+        ];
+        self.object_record.is_some()
+            && self.is_inherited()
+            && self.matrix == IDENTITY
+    }
+
+    pub(super) fn object_record(&self) -> Option<&str> {
+        self.object_record.as_deref()
+    }
+}
+
 struct ParsedFrame<'a> {
     length: usize,
     matrix: [f64; 12],
@@ -149,6 +174,30 @@ fn rigid_rotation(matrix: &[f64; 12]) -> bool {
     (determinant - 1.0).abs() < EPS_PLACEMENT_ROTATION
 }
 
+/// Read the FastLoad arrangement's two basis columns and a translation.
+pub(super) fn read_compact_transform(view: &mut View<'_>) -> Option<[f64; 12]> {
+    let mut atoms = [0.0; 9];
+    for atom in &mut atoms {
+        *atom = matrix_atom(view)?;
+    }
+    let [xx, yx, zx, xy, yy, zy, x, y, z] = atoms;
+    let matrix = [
+        xx,
+        xy,
+        yx * zy - zx * yy,
+        x,
+        yx,
+        yy,
+        zx * xy - xx * zy,
+        y,
+        zx,
+        zy,
+        xx * yy - yx * xy,
+        z,
+    ];
+    rigid_rotation(&matrix).then_some(matrix)
+}
+
 fn text_frame<'a>(view: &mut View<'a>) -> Option<&'a str> {
     if view.u8()? != 3 {
         return None;
@@ -161,9 +210,21 @@ fn text_frame<'a>(view: &mut View<'a>) -> Option<&'a str> {
     std::str::from_utf8(bytes).ok()
 }
 
+fn inherited_frame_prefix(bytes: &[u8]) -> bool {
+    let Some(prefix) = bytes.get(..18) else {
+        return false;
+    };
+    matches!(prefix, [0xff, 0x13, 0, 0xf0, 0, 0x14, 0, 0xe0, 0x28, 1, 0x58, 0xc1, ..]
+        | [0xff, 0x14, 0, 0xf0, 0, 0x15, 0, 0xe0, 0x28, 1, 0x58, 0xc1, ..])
+        && prefix[12..] == INHERITED_MATRIX_PREFIX
+}
+
 fn parse_frame(mut view: View<'_>) -> Option<ParsedFrame<'_>> {
     let start = view.position();
-    if view.array::<6>()? != MAGIC_VALUE {
+    let inherited = inherited_frame_prefix(view.unread());
+    if inherited {
+        view.skip(18)?;
+    } else if view.array::<6>()? != MAGIC_VALUE {
         return None;
     }
     let mut matrix = [0.0; 12];
@@ -178,6 +239,9 @@ fn parse_frame(mut view: View<'_>) -> Option<ParsedFrame<'_>> {
     }
     let label = text_frame(&mut view)?;
     let uuid = CanonicalUuid::new(text_frame(&mut view)?).ok()?;
+    if inherited && (label != " inherited" || view.array::<9>()? != INHERITED_STATE_TAIL) {
+        return None;
+    }
     Some(ParsedFrame {
         length: view.position().checked_sub(start)?,
         matrix,
@@ -221,7 +285,7 @@ pub(in crate::native) fn assembly_placements(
     };
     let mut records = Vec::new();
     for (relative, bytes) in payload.window().windows(MAGIC_VALUE.len()).enumerate() {
-        if bytes != MAGIC_VALUE {
+        if bytes != MAGIC_VALUE && !inherited_frame_prefix(&payload.window()[relative..]) {
             continue;
         }
         let Some(candidate) = payload.child(start + relative, end) else {

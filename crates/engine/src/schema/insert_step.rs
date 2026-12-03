@@ -165,6 +165,12 @@ pub struct InsertStepKeys {
     /// default), or only its solids as one Import feature.
     #[serde(default)]
     pub history: Option<HistoryParam>,
+    /// Units for an NX component placement when its parent omits the unit declaration.
+    #[serde(default)]
+    pub nx_placement_units: Option<super::file::NxPlacementUnits>,
+    /// Whether to allow a stored NX body when feature state is unresolved.
+    #[serde(default)]
+    pub nx_body_state: Option<super::file::NxBodyState>,
     /// true brings every solid in as a body of the import's own component: no components below
     /// it, no occurrences and no joints, a part the file places several times one body per
     /// placement where the file places it. Each body's name is prefixed with the outermost named

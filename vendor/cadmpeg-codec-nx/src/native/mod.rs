@@ -26,6 +26,8 @@ pub(crate) mod structure;
 pub(crate) mod substrate;
 pub(crate) mod toggle;
 
+pub use attach::{external_assembly, ExternalAssembly, ExternalAssemblyLengthUnit, ExternalOccurrence};
+
 /// Availability of typed native records during container retention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TypedNative {

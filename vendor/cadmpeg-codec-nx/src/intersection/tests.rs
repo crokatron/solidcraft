@@ -324,6 +324,40 @@ fn intersection_rejection_report_includes_support_and_identity_counts() {
 }
 
 #[test]
+fn intersection_merges_only_equivalent_parses_of_one_source_record() {
+    let stream = two_support_charted_intersection_curve_stream();
+    let graph = crate::topology::Graph::parse(&stream);
+    let [construction] = graph.composite_curves().try_into().unwrap();
+    let starts = graph.record_starts();
+    let layout = super::ChartPointLayout::Xyz3;
+    let charts = super::chart_records(&stream, layout, starts);
+    let terms = super::term_records(&stream, layout, starts);
+    let uv = super::uv_records(&stream, starts);
+    let bridges = super::blend_bound_records(&stream, starts);
+    let maps = super::AuxiliaryMaps {
+        charts: &charts,
+        terms: &terms,
+        uv: &uv,
+        bridges: &bridges,
+    };
+
+    let mut same_source = vec![construction];
+    super::merge_declared_composite_curves(&mut same_source, vec![construction]);
+    let scan = super::scan_with_auxiliaries(maps, &graph, same_source).unwrap();
+    assert_eq!(scan.source_constructions.len(), 1);
+    assert_eq!(scan.curves.len(), 1);
+    assert_eq!(scan.rejected.total(), 0);
+
+    let mut conflicting = construction;
+    conflicting.sense = !construction.sense;
+    let mut same_source = vec![construction];
+    super::merge_declared_composite_curves(&mut same_source, vec![conflicting]);
+    let scan = super::scan_with_auxiliaries(maps, &graph, same_source).unwrap();
+    assert!(scan.curves.is_empty());
+    assert_eq!(scan.rejected.duplicate_identity, 2);
+}
+
+#[test]
 fn intersection_rejects_duplicate_xmt_states_atomically() {
     let construction = |pos| crate::topology::CompositeCurve {
         xmt: 12,

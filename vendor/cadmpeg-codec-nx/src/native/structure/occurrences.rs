@@ -6,7 +6,10 @@ use cadmpeg_ir::features::NonEmptyMembers;
 use cadmpeg_ir::native::{NativeConvertError, NativeNamespace};
 use serde::{Deserialize, Serialize, Serializer};
 
-use super::{FastLoadComponentOccurrence, FastLoadComponentOccurrenceWire, OccurrenceLaneForm};
+use super::{
+    CompactTransform, FastLoadComponentOccurrence, FastLoadComponentOccurrenceWire,
+    OccurrenceLaneForm, OccurrenceMarker, MAX_COMPACT_TRANSFORMS,
+};
 
 /// Occurrences sharing one roster-level lane form.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -35,6 +38,26 @@ impl FastLoadOccurrences {
 
     pub(in crate::native) fn as_slice(&self) -> &[FastLoadComponentOccurrence] {
         self.0.as_ref().map_or(&[], |lane| lane.records.as_slice())
+    }
+
+    /// External import uses the supported all-`1` occurrence lanes.
+    pub(in crate::native) fn has_supported_import_state(&self) -> bool {
+        self.0.as_ref().is_some_and(|lane| {
+            matches!(
+                lane.form,
+                OccurrenceLaneForm::Base | OccurrenceLaneForm::Inherited
+            ) && lane
+                .records
+                .iter()
+                .all(|record| record.marker == OccurrenceMarker::One)
+        })
+    }
+
+    /// Whether placements require inherited-record corroboration.
+    pub(in crate::native) fn has_inherited_placements(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|lane| lane.form == OccurrenceLaneForm::Inherited)
     }
 
     pub(in crate::native) fn wire_records(
@@ -67,6 +90,26 @@ impl FastLoadOccurrences {
         {
             return Err(NativeConvertError::InvalidCollection(
                 "fast_load_component_occurrences.occurrence_lane_form disagrees across the roster"
+                    .into(),
+            ));
+        }
+        let compact_kind = first.compact_transform.as_ref().map(std::mem::discriminant);
+        if wire.iter().any(|record| {
+            record
+                .compact_transform
+                .as_ref()
+                .map(std::mem::discriminant)
+                != compact_kind
+        }) || (compact_kind.is_some() && form != OccurrenceLaneForm::Base)
+            || (matches!(first.compact_transform, Some(CompactTransform::Raw(_)))
+                && (wire.len() > MAX_COMPACT_TRANSFORMS
+                    || wire
+                        .iter()
+                        .enumerate()
+                        .any(|(ordinal, record)| usize::try_from(record.ordinal) != Ok(ordinal))))
+        {
+            return Err(NativeConvertError::InvalidCollection(
+                "fast_load_component_occurrences.compact_transform requires a complete counted lane"
                     .into(),
             ));
         }

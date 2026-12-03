@@ -263,6 +263,12 @@ pub fn ask(app: &mut SolveApp, path: &str, insert: bool) -> bool {
     if !app.preferences.ask_import_options && !board {
         return false;
     }
+    show_for_file(app, path, insert)
+}
+
+/// Show the format options when explicitly requested from a library card.
+pub(crate) fn show_for_file(app: &mut SolveApp, path: &str, insert: bool) -> bool {
+    let board = formats::import_for_path(path).and_then(|f| f.import.as_ref()).is_some_and(|i| i.target == ImportTarget::Kicad);
     let preferred = file_load::preferred_options(app, path);
     let Some(values) = Values::for_path(path, &[], &preferred) else { return false };
     if values.fields.is_empty() {

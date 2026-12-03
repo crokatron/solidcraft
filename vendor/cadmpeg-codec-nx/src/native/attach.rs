@@ -44,6 +44,8 @@ pub(super) mod expressions;
 pub(super) mod feature_projection;
 mod symbolic_thread;
 
+pub use assembly_occurrences::{external_assembly, ExternalAssembly, ExternalAssemblyLengthUnit, ExternalOccurrence};
+
 use body_selection::{
     atomic_disjoint_body_selections, boolean_participant_writer, boolean_target_output,
     boolean_target_writer, feature_body_selection, feature_body_selection_with_offset_blocks,

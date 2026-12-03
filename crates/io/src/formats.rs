@@ -170,6 +170,27 @@ const HISTORY: OptionSpec = OptionSpec {
 
 const FREECAD_IMPORT: &[OptionSpec] = &[UP_Z, STEP_NAMES, HISTORY];
 
+const NX_IMPORT: &[OptionSpec] = &[
+    UP_Z,
+    STEP_NAMES,
+    OptionSpec {
+        param: "nx_body_state",
+        label: "NX solid geometry",
+        kind: OptionKind::Choice {
+            choices: &[("evaluated", "Evaluated bodies"), ("saved", "Allow saved body when feature state is unknown")],
+            default: 0,
+        },
+    },
+    OptionSpec {
+        param: "nx_placement_units",
+        label: "NX assembly placement units",
+        kind: OptionKind::Choice {
+            choices: &[("auto", "Read from file"), ("mm", "Use mm if unspecified"), ("in", "Use inches if unspecified")],
+            default: 0,
+        },
+    },
+];
+
 /// What an OpenUSD file brings: its meshes as mesh bodies (the default, as before the option), or
 /// its exact B-rep where it has one (see `file.insert_mesh` and [`crate::UsdGeometry`]).
 const USD_GEOMETRY: OptionSpec = OptionSpec {
@@ -326,7 +347,7 @@ pub static FORMATS: &[FormatSpec] = &[
         label: "NX part (experimental)",
         extensions: &["prt"],
         role: Role::Artifact,
-        import: Some(ImportSpec { target: ImportTarget::Brep, options: BREP_IMPORT, native_only: true }),
+        import: Some(ImportSpec { target: ImportTarget::Brep, options: NX_IMPORT, native_only: true }),
         export: None,
     },
     FormatSpec {

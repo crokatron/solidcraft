@@ -23,7 +23,7 @@ pub fn restate_native_as_step(bytes: &[u8], file: &str, max_input_bytes: u64) ->
         })
 }
 
-mod convert {
+pub(super) mod convert {
     use std::io::Cursor;
 
     use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodeDepth, DecodeMode, DecodePolicy, ResourceLimits, View};
@@ -46,7 +46,7 @@ mod convert {
     /// Decode `bytes` (a file called `name`, extension `ext`) with the codec cadmpeg detects from
     /// the bytes, else the one the extension names, if it is one of `accepted`. Returns the codec id
     /// and the decoded model.
-    pub(super) fn decode(name: &str, ext: &str, bytes: &[u8], accepted: &[&str], max_input_bytes: u64) -> Result<(String, DecodeResult), String> {
+    pub(crate) fn decode(name: &str, ext: &str, bytes: &[u8], accepted: &[&str], max_input_bytes: u64) -> Result<(String, DecodeResult), String> {
         let policy = policy(max_input_bytes);
         let catalog = InputCatalog::with_builtins();
         let codec = {
@@ -110,8 +110,15 @@ mod convert {
             let omitted: Vec<_> =
                 report.losses.iter().filter(|loss| geometry_loss(loss)).take(6).map(|loss| format!("{}: {}", loss.code, loss.message)).collect();
             if !omitted.is_empty() {
+                let snapshot = report.losses.iter().any(|loss| loss.code.local_code() == "geometry.saved-body-snapshot")
+                    && report.losses.iter().filter(|loss| geometry_loss(loss)).all(|loss| loss.code.local_code() == "feature.suppression-unresolved");
+                let hint = if snapshot {
+                    " A complete saved body is available. In import options, set NX solid geometry to Allow saved body when feature state is unknown."
+                } else {
+                    ""
+                };
                 return Err(format!(
-                    "{name}: this NX part contains geometry or evaluated state the independent reader cannot yet reconstruct. {}",
+                    "{name}: this NX part contains geometry or evaluated state the independent reader cannot yet reconstruct. {}{hint}",
                     omitted.join("; ")
                 ));
             }
@@ -123,7 +130,7 @@ mod convert {
         ir_to_step(name, input_len, format, &ir, Some(&fidelity), warnings, max_input_bytes)
     }
 
-    pub(super) fn ir_to_step(
+    pub(crate) fn ir_to_step(
         name: &str,
         input_len: usize,
         format: &str,
@@ -165,7 +172,7 @@ mod convert {
     }
 
     /// A successful container decode is not sufficient evidence of a complete part.
-    fn geometry_loss(loss: &cadmpeg_ir::report::loss::LossNote) -> bool {
+    pub(crate) fn geometry_loss(loss: &cadmpeg_ir::report::loss::LossNote) -> bool {
         use cadmpeg_ir::report::{Severity, loss::LossTaxonomy};
         loss.severity >= Severity::Error
             || matches!(

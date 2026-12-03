@@ -6264,6 +6264,7 @@ version = "0.54.1"
 name = "solidcraft-cadmpeg"
 version = "0.54.1"
 dependencies = [
+ "cadmpeg-codec-nx",
  "cadmpeg-codec-sldprt",
  "cadmpeg-core",
  "cadmpeg-ir",

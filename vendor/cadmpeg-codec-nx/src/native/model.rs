@@ -688,6 +688,15 @@ pub(crate) fn terminal_feature_body_ids(
 }
 
 impl NativeModel {
+    /// Match the only saved segment body binding to its plain transmit stream.
+    pub(crate) fn has_unique_plain_body_binding(&self, stream_index: usize) -> bool {
+        let [binding] = self.segments.body_bindings.as_slice() else {
+            return false;
+        };
+        binding.stream_kind == crate::parasolid::StreamKind::Plain
+            && usize::try_from(binding.stream_ordinal).ok() == Some(stream_index)
+    }
+
     pub(crate) fn has_untransferred_parasolid_attribute_fields(&self) -> bool {
         parasolid_topology_attribute_fields_have_untransferred_values(
             &self.parasolid.attribute_definitions,

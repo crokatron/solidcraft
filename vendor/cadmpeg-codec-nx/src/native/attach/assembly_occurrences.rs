@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use cadmpeg_core::decode::{u64_from_index, DecodeContext};
+use cadmpeg_core::decode::{u64_from_index, DecodeArena, DecodeContext, DecodePolicy};
 use cadmpeg_core::CodecError;
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::ids::{OccurrenceId, ProductDefinitionId};
@@ -20,8 +20,286 @@ use crate::decode::ids::IdScope;
 use crate::loss::NxLossCode;
 use crate::native::assembly_placement::AssemblyPlacement;
 use crate::native::model::NativeModel;
-use crate::native::om::{ExpressionUnit, ExternalReference, ParameterFormula};
-use crate::native::structure::FastLoadComponentOccurrence;
+use crate::native::om::{Configuration, ExpressionUnit, ExternalReference, ParameterFormula};
+use crate::native::structure::{
+    occurrences::FastLoadOccurrences, FastLoadComponentOccurrence, FastLoadComponentPrototype,
+    FastLoadComponentUuid,
+};
+use crate::native::toggle::SavedToggleEntry;
+
+/// Unit evidence for the parent assembly's native placement translations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalAssemblyLengthUnit {
+    /// Millimeters, as indicated by a consistent native length-expression unit.
+    Millimeter,
+    /// Inches, as indicated by a consistent native length-expression unit.
+    Inch,
+}
+
+/// Completely bound component occurrences of an external NX assembly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternalAssembly {
+    /// All component occurrences, including repeated uses of the same part.
+    pub occurrences: Vec<ExternalOccurrence>,
+    /// Unit inferred from consistent native length-expression labels, if present.
+    pub length_unit: Option<ExternalAssemblyLengthUnit>,
+}
+
+/// One native component reference and its placement in the owning assembly file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternalOccurrence {
+    /// Child-part basename from the native external reference table.
+    pub file_name: String,
+    /// Native FastLoad prototype name.
+    pub name: String,
+    /// Proper rotation, stored by rows and applied to a column vector.
+    pub rotation: [[f64; 3]; 3],
+    /// Translation in the parent assembly's native length unit.
+    pub translation: [f64; 3],
+}
+
+/// Read a complete FastLoad occurrence set from the native records of a decoded NX part.
+///
+/// An absent roster and absent placement frames return `Ok(None)`. A partial or
+/// ambiguous join or unsupported saved occurrence state returns an error. The
+/// returned translation is raw and requires a unit selection if the evidence is
+/// absent and a translation is nonzero. Child-file resolution is caller-owned.
+/// Callers must also check the decode report for incomplete source decoding.
+pub fn external_assembly(ir: &CadIr) -> Result<Option<ExternalAssembly>, CodecError> {
+    let Some(namespace) = ir.native.namespace("nx") else {
+        return Ok(None);
+    };
+    let arena = DecodeArena::new();
+    let policy = DecodePolicy::default();
+    let (ctx, _) = DecodeContext::from_root_bytes(&[], &arena, &policy)?;
+    let occurrences = FastLoadOccurrences::from_namespace(&ctx, namespace)?;
+    let placements: Vec<AssemblyPlacement> =
+        namespace.arena_as_for_decode(&ctx, "assembly_placements")?;
+    let uses = occurrences.as_slice();
+    if uses.is_empty() && placements.is_empty() {
+        return Ok(None);
+    }
+    if !ir.model.bodies.is_empty()
+        || namespace
+            .arenas()
+            .iter()
+            .any(|(name, records)| name.starts_with("parasolid_deltas_") && !records.is_empty())
+    {
+        return Err(unsupported_assembly(
+            "inline bodies or Parasolid deltas are present",
+        ));
+    }
+    if uses.len() != placements.len() {
+        return Err(unsupported_assembly(
+            "FastLoad occurrence and placement counts differ",
+        ));
+    }
+    if !occurrences.has_supported_import_state() {
+        return Err(unsupported_assembly(
+            "unsupported FastLoad occurrence state",
+        ));
+    }
+    let configurations: Vec<Configuration> =
+        namespace.arena_as_for_decode(&ctx, "configurations")?;
+    if !matches!(
+        configurations.as_slice(),
+        [] | [Configuration {
+            is_default: true,
+            ..
+        }]
+    ) {
+        return Err(unsupported_assembly("unsupported saved arrangement state"));
+    }
+    for toggle in
+        namespace.arena_iter_as_for_decode::<SavedToggleEntry>(&ctx, "saved_toggle_entries")
+    {
+        if toggle?.is_off() {
+            return Err(unsupported_assembly("saved toggle state includes Off"));
+        }
+    }
+    let prototypes: Vec<FastLoadComponentPrototype> =
+        namespace.arena_as_for_decode(&ctx, "fast_load_component_prototypes")?;
+    let uuids = namespace.arena_as_for_decode(&ctx, "fast_load_component_uuids")?;
+    let references: Vec<ExternalReference> =
+        namespace.arena_as_for_decode(&ctx, "external_references")?;
+    let expressions: Vec<ParameterFormula> = namespace.arena_as_for_decode(&ctx, "expressions")?;
+    let length_unit = match part_length_unit(expressions.iter().map(|expression| &expression.unit))
+    {
+        PartLengthUnit::Millimeter => Some(ExternalAssemblyLengthUnit::Millimeter),
+        PartLengthUnit::Inch => Some(ExternalAssemblyLengthUnit::Inch),
+        PartLengthUnit::Mixed => {
+            return Err(unsupported_assembly(
+                "conflicting native length-expression units",
+            ));
+        }
+        PartLengthUnit::Undeclared => None,
+    };
+    let prototype_by_placement = if occurrences.has_inherited_placements() {
+        if configurations.len() != 1 {
+            return Err(unsupported_assembly("inherited placements require one saved default arrangement"));
+        }
+        crate::native::assembly_placement::admit_object_records(&ctx, namespace)?;
+        inherited_placement_prototypes(&placements, &uuids, uses, prototypes.len())?
+    } else if placements.iter().any(AssemblyPlacement::is_inherited) {
+        return Err(unsupported_assembly("inherited placements lack their FastLoad occurrence lane"));
+    } else if uses
+        .iter()
+        .any(FastLoadComponentOccurrence::has_compact_transform)
+    {
+        compact_placement_prototypes(&placements, &uuids, uses)?
+    } else {
+        placement_prototypes(&ctx, &placements, &uuids, uses, prototypes.len())?
+    };
+    ctx.charge_entities(
+        u64_from_index(placements.len()),
+        "NX external assembly occurrences",
+    )?;
+    let mut bound = Vec::new();
+    let mut filenames = BTreeMap::new();
+    for (placement, index) in placements.iter().zip(prototype_by_placement) {
+        let prototype = index
+            .and_then(|index| prototypes.get(index))
+            .ok_or_else(|| {
+                unsupported_assembly("placement UUID does not identify a unique FastLoad prototype")
+            })?;
+        let filename = *filenames.entry(&prototype.name).or_insert_with(|| {
+            unique_external_filename(
+                &prototype.name,
+                references.iter().map(|entry| entry.path.as_str()),
+            )
+        });
+        let filename = filename.ok_or_else(|| {
+            unsupported_assembly(format_args!(
+                "prototype {:?} lacks a unique external child filename",
+                prototype.name
+            ))
+        })?;
+        ctx.retain_bytes(
+            u64_from_index(filename.len()),
+            "NX external component filename",
+        )?;
+        ctx.retain_bytes(
+            u64_from_index(prototype.name.len()),
+            "NX occurrence prototype name",
+        )?;
+        let [xx, xy, xz, x, yx, yy, yz, y, zx, zy, zz, z] = placement.matrix;
+        bound.push(ExternalOccurrence {
+            file_name: filename.to_owned(),
+            name: prototype.name.clone(),
+            rotation: [[xx, xy, xz], [yx, yy, yz], [zx, zy, zz]],
+            translation: [x, y, z],
+        });
+    }
+    Ok(Some(ExternalAssembly {
+        occurrences: bound,
+        length_unit,
+    }))
+}
+
+fn unsupported_assembly(reason: impl std::fmt::Display) -> CodecError {
+    CodecError::NotImplemented(format!("NX external assembly: {reason}"))
+}
+
+/// A shared UUID cannot pair a placement with a particular prototype. When
+/// every bounded UG placement is identity, the resulting geometry is the
+/// same for every pairing, so use the file-authored FastLoad occurrence list.
+fn inherited_placement_prototypes(
+    placements: &[AssemblyPlacement],
+    uuids: &[FastLoadComponentUuid],
+    uses: &[FastLoadComponentOccurrence],
+    prototype_count: usize,
+) -> Result<Vec<Option<usize>>, CodecError> {
+    let [uuid] = uuids else {
+        return Err(unsupported_assembly("inherited placements require one common UUID"));
+    };
+    let mut owners = std::collections::BTreeSet::new();
+    if placements.iter().any(|placement| {
+        !placement.is_bound_inherited_identity()
+            || placement.uuid != uuid.uuid
+            || !placement.object_record().is_some_and(|record| owners.insert(record))
+    }) {
+        return Err(unsupported_assembly(
+            "each inherited placement must have an identity transform, the common UUID and a unique source record",
+        ));
+    }
+    let mut used = std::collections::BTreeSet::new();
+    for use_record in uses {
+        if use_record.component_uuid != uuid.id || use_record.prototype_index() >= prototype_count {
+            return Err(unsupported_assembly("incomplete inherited occurrence roster"));
+        }
+        used.insert(use_record.prototype_index());
+    }
+    if used.len() != prototype_count {
+        return Err(unsupported_assembly("incomplete inherited prototype coverage"));
+    }
+    Ok(uses.iter().map(|record| Some(record.prototype_index())).collect())
+}
+
+/// FastLoad stores its transform, prototype and UUID by the same use index.
+/// Corroborate every transform against a UUID-matched UG_PART record, with no
+/// ordering assumptions across the two streams. The one-byte atom count
+/// bounds the entire admitted lane to 28 placements.
+fn compact_placement_prototypes(
+    placements: &[AssemblyPlacement],
+    uuids: &[FastLoadComponentUuid],
+    uses: &[FastLoadComponentOccurrence],
+) -> Result<Vec<Option<usize>>, CodecError> {
+    let mut matched = vec![None; placements.len()];
+    for record in uses {
+        let fastload = record
+            .compact_transform()
+            .ok_or_else(|| unsupported_assembly("incomplete FastLoad compact placement lane"))?;
+        let uuid = uuids
+            .iter()
+            .find(|uuid| uuid.id == record.component_uuid)
+            .ok_or_else(|| {
+                unsupported_assembly("FastLoad compact placement lacks a UUID binding")
+            })?;
+        let mut candidates = placements.iter().enumerate().filter(|(_, placement)| {
+            placement.uuid == uuid.uuid && compact_transform_matches(&fastload, &placement.matrix)
+        });
+        let Some((index, first)) = candidates.next() else {
+            return Err(unsupported_assembly(
+                "FastLoad compact placement disagrees with UG_PART",
+            ));
+        };
+        let prototype = record.prototype_index();
+        let mut available = None;
+        for (index, placement) in std::iter::once((index, first)).chain(candidates) {
+            if first.matrix != placement.matrix
+                || matched[index].is_some_and(|known| known != prototype)
+            {
+                return Err(unsupported_assembly(
+                    "ambiguous FastLoad compact placement in UG_PART",
+                ));
+            }
+            if matched[index].is_none() && available.is_none() {
+                available = Some(index);
+            }
+        }
+        let index = available.ok_or_else(|| {
+            unsupported_assembly("FastLoad compact placement counts disagree with UG_PART")
+        })?;
+        matched[index] = Some(prototype);
+    }
+    Ok(matched)
+}
+
+fn compact_transform_matches(compact: &[f64; 12], full: &[f64; 12]) -> bool {
+    // Only the third rotation column is reconstructed as a cross product.
+    // The two serialized basis columns and the translation must agree exactly.
+    compact
+        .iter()
+        .zip(full)
+        .enumerate()
+        .all(|(index, (compact, full))| {
+            if index % 4 == 2 {
+                (compact - full).abs() < 1e-10
+            } else {
+                compact == full
+            }
+        })
+}
 
 /// Length unit of the part's numeric expressions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,9 +401,11 @@ fn occurrence_id(scope: &IdScope, key: &str) -> Result<OccurrenceId, CodecError>
 /// Prototype index of each placement whose UUID group names one prototype.
 fn placement_prototypes(
     ctx: &DecodeContext<'_>,
-    model: &NativeModel,
+    placements: &[AssemblyPlacement],
+    uuids: &[FastLoadComponentUuid],
+    occurrences: &[FastLoadComponentOccurrence],
+    prototype_count: usize,
 ) -> Result<Vec<Option<usize>>, CodecError> {
-    let placements = &model.om.assembly_placements;
     let mut placements_by_uuid = BTreeMap::<&str, Vec<usize>>::new();
     for (index, placement) in placements.iter().enumerate() {
         placements_by_uuid
@@ -134,14 +414,14 @@ fn placement_prototypes(
             .push(index);
     }
     let mut uuid_ids_by_text = BTreeMap::<&str, Vec<&str>>::new();
-    for uuid in &model.structure.uuids {
+    for uuid in uuids {
         uuid_ids_by_text
             .entry(uuid.uuid.as_str())
             .or_default()
             .push(uuid.id.as_str());
     }
     let mut uses_by_uuid_id = BTreeMap::<&str, Vec<&FastLoadComponentOccurrence>>::new();
-    for use_record in model.structure.occurrences.as_slice() {
+    for use_record in occurrences {
         uses_by_uuid_id
             .entry(use_record.component_uuid.as_str())
             .or_default()
@@ -160,7 +440,7 @@ fn placement_prototypes(
         let Some(prototype) = unique_prototype(
             placement_indices.len(),
             uses.iter().map(|use_record| use_record.prototype_index()),
-            model.structure.prototypes.len(),
+            prototype_count,
         ) else {
             continue;
         };
@@ -209,7 +489,13 @@ pub(super) fn attach(
         return Ok(());
     }
 
-    let prototype_by_placement = placement_prototypes(ctx, model)?;
+    let prototype_by_placement = placement_prototypes(
+        ctx,
+        placements,
+        &model.structure.uuids,
+        model.structure.occurrences.as_slice(),
+        model.structure.prototypes.len(),
+    )?;
     let resolved = prototype_by_placement.iter().flatten().count();
     let unresolved = placements.len() - resolved;
     if unresolved != 0 {

@@ -96,6 +96,8 @@ loss_codes! {
     AttributeListUnresolved => ("attribute.list-unresolved", Warning, AttributesNotTransferred),
     /// Feature-history suppression state remains unresolved.
     FeatureSuppressionUnresolved => ("feature.suppression-unresolved", Warning, FeatureHistoryRetained),
+    /// One complete closed solid read from a single saved body segment.
+    StoredBodySnapshot => ("geometry.saved-body-snapshot", Info, CarrierSummary),
     /// Configuration activation, body membership, or evaluated state is incomplete.
     ConfigurationStateUnresolved => ("configuration.state-unresolved", Warning, FeatureHistoryRetained),
     /// Expression parameter evaluation or dependency semantics are incomplete.
@@ -244,6 +246,7 @@ mod tests {
                 "attribute.value-unresolved",
                 "attribute.list-unresolved",
                 "feature.suppression-unresolved",
+                "geometry.saved-body-snapshot",
                 "configuration.state-unresolved",
                 "expression.parameter-incomplete",
                 "feature.native-kind-retained",

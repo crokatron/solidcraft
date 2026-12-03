@@ -1,0 +1,74 @@
+{
+  "ar": {
+    "nx_import.allow_stored": "السماح بالجسم المحفوظ عند تعذّر تحديد حالة السمات",
+    "nx_import.body_geometry": "هندسة أجسام NX الصلبة",
+    "nx_import.evaluated_bodies": "الأجسام المحسوبة",
+    "nx_import.file_units": "قراءة من الملف",
+    "nx_import.inches": "استخدام البوصة إذا لم تُحدَّد الوحدة",
+    "nx_import.millimetres": "استخدام الملليمتر إذا لم تُحدَّد الوحدة",
+    "nx_import.placement_units": "وحدات موضع مكونات تجميع NX"
+  },
+  "de": {
+    "nx_import.allow_stored": "Gespeicherten Körper bei unbekanntem Feature-Status zulassen",
+    "nx_import.body_geometry": "NX-Volumengeometrie",
+    "nx_import.evaluated_bodies": "Ausgewertete Körper",
+    "nx_import.file_units": "Aus Datei lesen",
+    "nx_import.inches": "Bei fehlender Angabe Zoll verwenden",
+    "nx_import.millimetres": "Bei fehlender Angabe Millimeter verwenden",
+    "nx_import.placement_units": "Einheiten für NX-Baugruppenpositionen"
+  },
+  "en": {
+    "nx_import.allow_stored": "Allow saved body when feature state is unknown",
+    "nx_import.body_geometry": "NX solid geometry",
+    "nx_import.evaluated_bodies": "Evaluated bodies",
+    "nx_import.file_units": "Read from file",
+    "nx_import.inches": "Use inches if unspecified",
+    "nx_import.millimetres": "Use mm if unspecified",
+    "nx_import.placement_units": "NX assembly placement units"
+  },
+  "he": {
+    "nx_import.allow_stored": "אפשר גוף שמור כאשר מצב התכונות אינו ידוע",
+    "nx_import.body_geometry": "גאומטריית המוצקים של NX",
+    "nx_import.evaluated_bodies": "גופים מחושבים",
+    "nx_import.file_units": "קריאה מהקובץ",
+    "nx_import.inches": "השתמש באינצ׳ים אם לא צוינו יחידות",
+    "nx_import.millimetres": "השתמש במילימטרים אם לא צוינו יחידות",
+    "nx_import.placement_units": "יחידות למיקום רכיבי הרכבת NX"
+  },
+  "ja": {
+    "nx_import.allow_stored": "フィーチャの状態が不明な場合は保存済みボディを使用",
+    "nx_import.body_geometry": "NX のソリッド形状",
+    "nx_import.evaluated_bodies": "評価済みボディ",
+    "nx_import.file_units": "ファイルから読み取る",
+    "nx_import.inches": "指定がない場合はインチを使用",
+    "nx_import.millimetres": "指定がない場合はミリメートルを使用",
+    "nx_import.placement_units": "NX アセンブリの配置単位"
+  },
+  "ko": {
+    "nx_import.allow_stored": "피처 상태를 알 수 없으면 저장된 바디 허용",
+    "nx_import.body_geometry": "NX 솔리드 형상",
+    "nx_import.evaluated_bodies": "평가된 바디",
+    "nx_import.file_units": "파일에서 읽기",
+    "nx_import.inches": "단위가 없으면 인치 사용",
+    "nx_import.millimetres": "단위가 없으면 밀리미터 사용",
+    "nx_import.placement_units": "NX 어셈블리 배치 단위"
+  },
+  "vi": {
+    "nx_import.allow_stored": "Cho phép dùng khối đã lưu khi chưa rõ trạng thái đặc trưng",
+    "nx_import.body_geometry": "Hình học khối đặc NX",
+    "nx_import.evaluated_bodies": "Khối đã tính toán",
+    "nx_import.file_units": "Đọc từ tệp",
+    "nx_import.inches": "Dùng inch nếu tệp không ghi đơn vị",
+    "nx_import.millimetres": "Dùng milimét nếu tệp không ghi đơn vị",
+    "nx_import.placement_units": "Đơn vị định vị cụm lắp ráp NX"
+  },
+  "zh": {
+    "nx_import.allow_stored": "特征状态未知时允许使用已保存的实体",
+    "nx_import.body_geometry": "NX 实体几何",
+    "nx_import.evaluated_bodies": "已求值实体",
+    "nx_import.file_units": "从文件读取",
+    "nx_import.inches": "未指定时使用英寸",
+    "nx_import.millimetres": "未指定时使用毫米",
+    "nx_import.placement_units": "NX 装配定位单位"
+  }
+}

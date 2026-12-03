@@ -560,6 +560,8 @@ pub(super) struct StepOptions {
     folder: bool,
     /// Try to recover supported native features (otherwise import the saved solids).
     history: bool,
+    nx_placement_mm: Option<f64>,
+    nx_saved_body: bool,
     /// `flatten: true` (`file.insert_step` only): every solid a body of the import's component,
     /// with no components below it and no joints (`import::Tree::StepFlat`), and bodies named
     /// after their part where the file gives them a placeholder. `false` (the default) keeps the
@@ -618,7 +620,37 @@ fn step_options(p: &Value, cmd: &str) -> Result<StepOptions> {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, BODY_INDEX_NUMBER_MESSAGE))?),
     };
-    Ok(StepOptions { y_up, names, folder, history, flatten: false, reader, body_index, split_to_files: false, split_folder: None, split_name: None })
+    let nx_placement_mm = match p.get("nx_placement_units") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_str() {
+            Some("auto") => None,
+            Some("mm") => Some(1.0),
+            Some("in") => Some(25.4),
+            _ => return Err(bad(cmd, "`nx_placement_units` must be auto, mm or in")),
+        },
+    };
+    let nx_saved_body = match p.get("nx_body_state") {
+        None | Some(Value::Null) => false,
+        Some(v) => match v.as_str() {
+            Some("evaluated") => false,
+            Some("saved") => true,
+            _ => return Err(bad(cmd, "`nx_body_state` must be evaluated or saved")),
+        },
+    };
+    Ok(StepOptions {
+        y_up,
+        names,
+        folder,
+        history,
+        nx_placement_mm,
+        nx_saved_body,
+        flatten: false,
+        reader,
+        body_index,
+        split_to_files: false,
+        split_folder: None,
+        split_name: None,
+    })
 }
 
 const BODY_INDEX_NUMBER_MESSAGE: &str = "`body_index` must be a whole number, 0 or more";
@@ -775,8 +807,16 @@ fn add_step_bytes(
             Err(why) => not_rebuilt = Some(format!("the feature history was not rebuilt, so the file's solids were imported instead: {why}")),
         }
     }
-    let mut sf = solidcraft_io::step_import_feature_selection(bytes, path, options.names, options.reader, options.body_index)
-        .map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let read = || solidcraft_io::step_import_feature_selection(bytes, path, options.names, options.reader, options.body_index);
+    #[cfg(not(target_arch = "wasm32"))]
+    let imported = if nx {
+        solidcraft_io::nx_import_from_path(bytes, path, options.names, options.reader, options.nx_placement_mm, options.nx_saved_body)
+    } else {
+        read()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let imported = read();
+    let mut sf = imported.map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let freecad_history = freecad && not_rebuilt.is_some();
     sf.warnings.splice(0..0, not_rebuilt);
     let mut reply = add_read_step(s, path, name, options, sf, bytes, profiled)?;
@@ -1223,6 +1263,8 @@ fn add_usd_exact(s: &mut Session, path: &str, name: Option<&str>, y_up: Option<b
         names: solidcraft_io::StepNames::default(),
         folder: false,
         history: false,
+        nx_placement_mm: None,
+        nx_saved_body: false,
         flatten: false,
         reader: solidcraft_io::StepReader::Cadmpeg,
         body_index: None,

@@ -1081,6 +1081,23 @@ pub enum HistoryParam {
     Solids,
 }
 
+/// Units to use for an NX assembly placement whose parent omits the unit declaration.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum NxPlacementUnits {
+    Auto,
+    Mm,
+    In,
+}
+
+/// Whether a complete cached NX body may be imported when feature state is unresolved.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum NxBodyState {
+    Evaluated,
+    Saved,
+}
+
 /// `reader` of `doc.open` and `file.insert_step`: which reader reads a STEP, IGES, FreeCAD or
 /// Rhino file, `solidcraft` (SolidCraft's own STEP or IGES reader, which keeps the STEP text; a
 /// FreeCAD or Rhino file restated as STEP by cadmpeg's writer first) or `cadmpeg` (cadmpeg's
@@ -1214,6 +1231,10 @@ pub struct OpenParams {
     /// SolidCraft features, or only its solids as one Import feature. Default: features.
     #[serde(default)]
     pub history: Option<HistoryParam>,
+    #[serde(default)]
+    pub nx_placement_units: Option<NxPlacementUnits>,
+    #[serde(default)]
+    pub nx_body_state: Option<NxBodyState>,
     /// For a STEP (`.step`, `.stp`), IGES (`.igs`, `.iges`), FreeCAD or Rhino file (ignored for
     /// other files): which reader reads it.
     /// Default: solidcraft.

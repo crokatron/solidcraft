@@ -2549,7 +2549,7 @@ pub(super) struct Configuration {
     /// Arrangement name.
     pub(super) name: String,
     /// Whether NX marks this arrangement as the default.
-    is_default: bool,
+    pub(super) is_default: bool,
     /// Directory entry containing the arrangement XML.
     source_entry: String,
     /// Absolute file offset of the arrangement element.

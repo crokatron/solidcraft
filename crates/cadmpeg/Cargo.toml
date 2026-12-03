@@ -22,6 +22,7 @@ cadmpeg-ir = { workspace = true }
 cadmpeg-registry = { workspace = true }
 # Independent standalone XT decoding; kept inside the codec boundary.
 cadmpeg-codec-sldprt = "=0.6.12"
+cadmpeg-codec-nx = "=0.6.12"
 
 # cadmpeg's own example model (a 10 mm cube) as the input its OpenUSD writer writes, for the
 # test that reads that format.

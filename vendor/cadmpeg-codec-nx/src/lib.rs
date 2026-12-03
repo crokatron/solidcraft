@@ -116,6 +116,8 @@ const RETAINED_PARASOLID_STREAM_ID_PREFIX: &str = "nx:container:parasolid#";
 #[doc(hidden)]
 pub mod fuzz;
 
+pub use native::{external_assembly, ExternalAssembly, ExternalAssemblyLengthUnit, ExternalOccurrence};
+
 #[doc(hidden)]
 pub use evaluation::{
     saved_body_census_evidence, BodyCensusEvaluation, FeatureBoundary, UnsupportedBodyCensusReason,

@@ -4,6 +4,7 @@
 
 use std::io::Cursor;
 
+use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodePolicy};
 use cadmpeg_ir::codec::{Codec, DecodeOptions, DecodeResult};
 use cadmpeg_ir::products::{ExternalDocument, Occurrence, OccurrenceParent, PrototypeReference};
 use serde_json::Value;
@@ -11,7 +12,7 @@ use serde_json::Value;
 use crate::loss::NxLossCode;
 use crate::test_support::test_om::offset_only_indexed_om_section;
 use crate::test_support::test_prt::prt_with_named_payloads;
-use crate::NxCodec;
+use crate::{external_assembly, ExternalAssemblyLengthUnit, NxCodec};
 
 const FRAME_UUID: &str = "01234567-89ab-cdef-0123-456789abcdef";
 const PROTOTYPE: &str = "pin";
@@ -24,17 +25,41 @@ fn append_fastload_string(bytes: &mut Vec<u8>, tag: u8, value: &str) {
 }
 
 fn fastload_structure_with_two_same_prototype_uses(uuid: &str) -> Vec<u8> {
-    let mut bytes = vec![1, 2, 0x42, 0];
+    fastload_structure_with_uses(uuid, &[PROTOTYPE], &[1, 1], Vec::new())
+}
+
+fn fastload_structure_with_uses(
+    uuid: &str,
+    prototypes: &[&str],
+    uses: &[u8],
+    mut bytes: Vec<u8>,
+) -> Vec<u8> {
+    let occurrence_count = u8::try_from(uses.len() + 1).unwrap();
+    bytes.extend([1, 2, 0x42, 0]);
     bytes.extend([1, 2]);
     append_fastload_string(&mut bytes, 4, "MODEL");
-    bytes.extend([1, 3, 0, 0, 1, 3, b'9', b'9']);
-    bytes.extend([1, 2, 0xff, 0xff, 0xff, 0xff, 1, 2]);
-    append_fastload_string(&mut bytes, 4, PROTOTYPE);
-    bytes.extend([1, 3, 1, 1]);
+    bytes.extend([1, 3, 0, 0, 1, occurrence_count]);
+    bytes.extend(std::iter::repeat_n(b'1', uses.len()));
+    bytes.extend([
+        1,
+        2,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        1,
+        u8::try_from(prototypes.len() + 1).unwrap(),
+    ]);
+    for name in prototypes {
+        append_fastload_string(&mut bytes, 4, name);
+    }
+    bytes.extend([1, occurrence_count]);
+    bytes.extend(uses);
     bytes.extend([1, 2, 3, 38]);
     bytes.extend(uuid.as_bytes());
     bytes.push(0);
-    bytes.extend([1, 3, 1, 1]);
+    bytes.extend([1, occurrence_count]);
+    bytes.extend(std::iter::repeat_n(1, uses.len()));
 
     let mut structure = vec![0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0];
     structure.extend(u32::try_from(bytes.len()).unwrap().to_be_bytes());
@@ -45,16 +70,65 @@ fn fastload_structure_with_two_same_prototype_uses(uuid: &str) -> Vec<u8> {
 /// Eight-byte placement atom: the big-endian binary64 of `4 * value` with
 /// `0x10` subtracted from its first byte.
 fn placement_atom(value: f64) -> Vec<u8> {
+    if value == 0.0 {
+        return vec![0];
+    }
     let mut atom = (4.0 * value).to_be_bytes().to_vec();
     atom[0] -= 0x10;
     atom
 }
 
+#[test]
+fn inherited_occurrences_require_complete_placement_and_arrangement_records() {
+    let mut structure = fastload_structure_with_uses(FRAME_UUID, &["pin", "plate"], &[1, 2, 1], Vec::new());
+    structure.splice(12..16, [1, 2, 0x43, 1, 2, 0x42]);
+    let flags = structure.windows(4).position(|window| window == [1, 3, 0, 0]).unwrap();
+    structure.splice(flags..flags + 4, [1, 4, 1, 0, 0]);
+    let size = u32::try_from(structure.len() - 12).unwrap().to_be_bytes();
+    structure[8..12].copy_from_slice(&size);
+
+    let mut frame = vec![
+        0xff, 0x13, 0, 0xf0, 0, 0x14, 0, 0xe0, 0x28, 1, 0x58, 0xc1,
+        0xf0, 0, 0x45, 1, 4, 1,
+    ];
+    frame.extend([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]);
+    frame.extend([0, 0, 0, 1, 1, 0xf0, 0, 0, 0]);
+    append_fastload_string(&mut frame, 3, " inherited");
+    append_fastload_string(&mut frame, 3, FRAME_UUID);
+    frame.extend([5, 1, 0xff, 3, 2, 0, 0xff, 0xff, 1]);
+
+    let file = |payload| {
+        prt_with_named_payloads(&[
+            ("/Root/UG_PART/UG_PART", payload),
+            ("/Root/FastLoad/Structure", structure.clone()),
+        ])
+    };
+    let full = decode(file(frame.repeat(3)));
+    assert_eq!(native_counts(&full), (3, 3));
+    assert!(external_assembly(full.ir())
+        .unwrap_err()
+        .to_string()
+        .contains("require one saved default arrangement"));
+
+    frame.pop();
+    let incomplete = decode(file(frame));
+    assert_eq!(native_counts(&incomplete), (0, 3));
+    assert!(external_assembly(incomplete.ir())
+        .unwrap_err()
+        .to_string()
+        .contains("occurrence and placement counts differ"));
+}
+
 fn placement_with_translation(uuid: &str, translation: [f64; 3]) -> Vec<u8> {
+    let rotation = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    placement_frame(uuid, rotation, translation)
+}
+
+fn placement_frame(uuid: &str, rotation: [[f64; 3]; 3], translation: [f64; 3]) -> Vec<u8> {
     let mut frame = crate::layout::assembly_placement_prefix::MAGIC_VALUE.to_vec();
-    for (row, value) in translation.into_iter().enumerate() {
-        for column in 0..3 {
-            frame.push(u8::from(row == column));
+    for (axis, value) in rotation.into_iter().zip(translation) {
+        for component in axis {
+            frame.extend(placement_atom(component));
         }
         frame.extend(placement_atom(value));
     }
@@ -192,6 +266,209 @@ fn unequal_placement_and_use_counts_withhold_the_uuid_group() {
         &result,
         NxLossCode::AssemblyPlacementFrameUnresolved
     ));
+}
+
+fn external_placement_file(om_section: Option<Vec<u8>>, placement_count: usize) -> Vec<u8> {
+    let mut part = om_section.unwrap_or_default();
+    for index in 0..placement_count {
+        let offset = f64::from(u32::try_from(index).unwrap());
+        part.extend(placement_with_translation(
+            FRAME_UUID,
+            [0.0, 0.0, 25.0 + offset],
+        ));
+    }
+    prt_with_named_payloads(&[
+        ("/Root/UG_PART/UG_PART", part),
+        (
+            "/Root/FastLoad/Structure",
+            fastload_structure_with_two_same_prototype_uses(FRAME_UUID),
+        ),
+        (
+            "/Root/UG_PART/ExternalReferences",
+            b"EXTREFSTREAM\x01\x01\x00\x00\x00\x07\x00Pin.prt".to_vec(),
+        ),
+    ])
+}
+
+#[test]
+fn external_assembly_preserves_repeats_and_raw_undeclared_translation() {
+    let result = decode(external_placement_file(None, 2));
+    let assembly = external_assembly(result.ir()).unwrap().unwrap();
+    assert_eq!(assembly.length_unit, None);
+    assert_eq!(assembly.occurrences.len(), 2);
+    for (ordinal, occurrence) in assembly.occurrences.iter().enumerate() {
+        assert_eq!(occurrence.file_name, "Pin.prt");
+        assert_eq!(occurrence.name, PROTOTYPE);
+        assert_eq!(
+            occurrence.rotation,
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        );
+        assert_eq!(
+            occurrence.translation,
+            [0.0, 0.0, 25.0 + f64::from(u32::try_from(ordinal).unwrap())]
+        );
+    }
+}
+
+#[test]
+fn external_assembly_preserves_consistent_length_expression_evidence() {
+    let result = decode(external_placement_file(
+        Some(offset_only_indexed_om_section()),
+        2,
+    ));
+    let assembly = external_assembly(result.ir()).unwrap().unwrap();
+    assert_eq!(
+        assembly.length_unit,
+        Some(ExternalAssemblyLengthUnit::Millimeter)
+    );
+}
+
+#[test]
+fn external_assembly_refuses_conflicting_length_expression_evidence() {
+    let result = decode(external_placement_file(
+        Some(offset_only_indexed_om_section()),
+        2,
+    ));
+    let mut ir = result.ir().clone();
+    let arena = DecodeArena::new();
+    let policy = DecodePolicy::default();
+    let (ctx, _) = DecodeContext::from_root_bytes(&[], &arena, &policy).unwrap();
+    let namespace = ir.native.namespace_mut("nx");
+    let mut expressions: Vec<Value> = namespace.arena_as("expressions").unwrap();
+    let mut inches = expressions[0].clone();
+    inches["id"] = serde_json::json!("nx:expression:inches#0");
+    inches["unit"] = serde_json::json!("inch");
+    expressions.push(inches);
+    namespace
+        .set_arena(&ctx, "expressions", &expressions)
+        .unwrap();
+    assert!(external_assembly(&ir)
+        .unwrap_err()
+        .to_string()
+        .contains("conflicting native length-expression units"));
+}
+
+#[test]
+fn external_assembly_refuses_incomplete_or_unresolved_component_bindings() {
+    let result = decode(external_placement_file(None, 1));
+    assert!(external_assembly(result.ir())
+        .unwrap_err()
+        .to_string()
+        .contains("counts differ"));
+    let result = decode(two_placement_file(None, 2));
+    assert!(external_assembly(result.ir())
+        .unwrap_err()
+        .to_string()
+        .contains("lacks a unique external child filename"));
+}
+
+#[test]
+fn external_assembly_refuses_unresolved_occurrence_state() {
+    let result = decode(external_placement_file(None, 2));
+    let mut ir = result.ir().clone();
+    let arena = DecodeArena::new();
+    let policy = DecodePolicy::default();
+    let (ctx, _) = DecodeContext::from_root_bytes(&[], &arena, &policy).unwrap();
+    let namespace = ir.native.namespace_mut("nx");
+    let mut wire: Vec<Value> = namespace
+        .arena_as("fast_load_component_occurrences")
+        .unwrap();
+    wire[0]["marker"] = serde_json::json!(57);
+    namespace
+        .set_arena(&ctx, "fast_load_component_occurrences", &wire)
+        .unwrap();
+    assert!(external_assembly(&ir)
+        .unwrap_err()
+        .to_string()
+        .contains("unsupported FastLoad occurrence state"));
+}
+
+fn compact_placement_file(cached_x: f64, count: u8, coincident: bool, uses: [u8; 2]) -> Vec<u8> {
+    const TURN: [[f64; 3]; 3] = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+    const IDENTITY: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let (second_rotation, second_x) = if coincident {
+        (IDENTITY, 25.0)
+    } else {
+        (TURN, 80.0)
+    };
+    let mut part = placement_frame(FRAME_UUID, second_rotation, [second_x, 0.0, 0.0]);
+    part.extend(placement_frame(FRAME_UUID, IDENTITY, [25.0, 0.0, 0.0]));
+
+    let mut lane = vec![0, 1, 3, 0x43, 0xff, 1, count];
+    for (rotation, x) in [(IDENTITY, 25.0), (second_rotation, cached_x)] {
+        for column in 0..2 {
+            for row in &rotation {
+                lane.extend(placement_atom(row[column]));
+            }
+        }
+        for value in [x, 0.0, 0.0] {
+            lane.extend(placement_atom(value));
+        }
+    }
+    prt_with_named_payloads(&[
+        ("/Root/UG_PART/UG_PART", part),
+        (
+            "/Root/FastLoad/Structure",
+            fastload_structure_with_uses(FRAME_UUID, &["pin", "arm"], &uses, lane),
+        ),
+        (
+            "/Root/UG_PART/ExternalReferences",
+            b"EXTREFSTREAM\x01\x02\x00\x00\x00\x07\x00Pin.prt\x07\x00Arm.prt".to_vec(),
+        ),
+    ])
+}
+
+#[test]
+fn external_assembly_joins_mixed_prototypes_by_matching_fastload_and_ug_frames() {
+    let result = decode(compact_placement_file(80.0, 19, false, [1, 2]));
+    let assembly = external_assembly(result.ir()).unwrap().unwrap();
+    assert_eq!(assembly.occurrences.len(), 2);
+    let arm = &assembly.occurrences[0];
+    assert_eq!(arm.file_name, "Arm.prt");
+    assert_eq!(arm.translation, [80.0, 0.0, 0.0]);
+    assert_eq!(
+        arm.rotation,
+        [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]
+    );
+    let pin = &assembly.occurrences[1];
+    assert_eq!(pin.file_name, "Pin.prt");
+    assert_eq!(pin.translation, [25.0, 0.0, 0.0]);
+}
+
+#[test]
+fn external_assembly_refuses_a_conflicting_fastload_transform() {
+    let result = decode(compact_placement_file(81.0, 19, false, [1, 2]));
+    assert!(external_assembly(result.ir())
+        .unwrap_err()
+        .to_string()
+        .contains("disagrees with UG_PART"));
+}
+
+#[test]
+fn external_assembly_withholds_an_incomplete_fastload_transform_lane() {
+    let result = decode(compact_placement_file(80.0, 18, false, [1, 2]));
+    assert_eq!(native_counts(&result), (2, 2));
+    assert!(external_assembly(result.ir())
+        .unwrap_err()
+        .to_string()
+        .contains("incomplete FastLoad compact placement lane"));
+}
+
+#[test]
+fn external_assembly_preserves_coincident_uses_of_the_same_prototype() {
+    let result = decode(compact_placement_file(25.0, 19, true, [1, 1]));
+    let assembly = external_assembly(result.ir()).unwrap().unwrap();
+    assert_eq!(assembly.occurrences.len(), 2);
+    assert_eq!(assembly.occurrences[0], assembly.occurrences[1]);
+}
+
+#[test]
+fn external_assembly_refuses_coincident_uses_of_different_prototypes() {
+    let result = decode(compact_placement_file(25.0, 19, true, [1, 2]));
+    assert!(external_assembly(result.ir())
+        .unwrap_err()
+        .to_string()
+        .contains("ambiguous FastLoad compact placement in UG_PART"));
 }
 
 /// A STEP twin occurrence: child filename, translation, and the sign of the

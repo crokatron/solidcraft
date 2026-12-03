@@ -389,7 +389,10 @@ pub(crate) fn scan_with_graph(
     let starts = graph.record_starts();
     let uv = uv_records(stream, starts);
     let mut constructions = graph.composite_curves();
-    append_declared_composite_curves(stream, &mut constructions);
+    merge_declared_composite_curves(
+        &mut constructions,
+        topology::declared_composite_curves(stream),
+    );
     scan_with_auxiliaries(
         AuxiliaryMaps {
             charts: &chart_records(stream, point_layout, starts),
@@ -402,9 +405,25 @@ pub(crate) fn scan_with_graph(
     )
 }
 
-fn append_declared_composite_curves(stream: &[u8], constructions: &mut Vec<CompositeCurve>) {
-    let declared = topology::declared_composite_curves(stream);
-    constructions.extend(declared);
+fn merge_declared_composite_curves(
+    constructions: &mut Vec<CompositeCurve>,
+    declared: Vec<CompositeCurve>,
+) {
+    if declared.is_empty() {
+        return;
+    }
+    // The sequential graph can already own the first use of a schema. Merge
+    // the two interpretations only when the physical offset and decoded fields agree.
+    let by_offset: BTreeMap<_, _> =
+        constructions.iter().map(|curve| (curve.pos, *curve)).collect();
+    constructions.extend(declared.into_iter().filter(|curve| {
+        by_offset.get(&curve.pos).is_none_or(|known| {
+            known.xmt != curve.xmt
+                || known.header_references != curve.header_references
+                || known.sense != curve.sense
+                || known.references != curve.references
+        })
+    }));
 }
 
 #[derive(Clone, Copy)]

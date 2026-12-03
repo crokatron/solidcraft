@@ -26,6 +26,10 @@ pub mod formats;
 mod gerber;
 mod gerber_area;
 mod gerber_set;
+#[cfg(not(target_arch = "wasm32"))]
+mod nx_assembly;
+#[cfg(not(target_arch = "wasm32"))]
+pub use nx_assembly::nx_import_from_path;
 mod glb;
 pub use design::CacheStanding;
 pub use design::DesignCompression;
@@ -114,8 +118,8 @@ pub use native_cad::cadmpeg_iges_records;
 pub use native_cad::cadmpeg_step_records;
 pub use native_cad::detects_freecad;
 pub use native_cad::is_freecad_path;
-pub use native_cad::is_nx_part_path;
 pub use native_cad::is_native_cad_path;
+pub use native_cad::is_nx_part_path;
 pub use native_cad::is_usd_path;
 pub use native_cad::native_cad_design;
 pub use native_cad::native_cad_records;
@@ -698,6 +702,17 @@ pub fn step_import_feature_selection(
     reader: StepReader,
     body_index: Option<usize>,
 ) -> Result<StepFeature> {
+    read_step_feature(bytes, file, names, reader, body_index, false)
+}
+
+fn read_step_feature(
+    bytes: &[u8],
+    file: &str,
+    names: StepNames,
+    reader: StepReader,
+    body_index: Option<usize>,
+    nx_saved_body: bool,
+) -> Result<StepFeature> {
     if body_index.is_some() && !reader.supports_body_selection(file) {
         return Err(IoError::Invalid("`body_index` requires a STEP file and the SolidCraft reader".into()));
     }
@@ -715,7 +730,12 @@ pub fn step_import_feature_selection(
     // STEP is 7-bit text with escapes; tolerate stray 8-bit bytes. IGES and the cadmpeg formats
     // are restated as STEP (the feature keeps that STEP text).
     let (text, iges_warnings) = if is_native_cad_path(file) {
-        native_cad_to_step(bytes, file).map_err(IoError::Invalid)?
+        match native_cad_to_step(bytes, file) {
+            Err(e) if nx_saved_body && is_nx_part_path(file) && e.contains("nx/feature.suppression-unresolved:") => {
+                solidcraft_cadmpeg::staged::nx_saved_snapshot_step(file, bytes, limits::Kind::Step.limit()).map_err(IoError::Invalid)?
+            }
+            other => other.map_err(IoError::Invalid)?,
+        }
     } else if is_iges_path(file) {
         solidcraft_kernel::iges_to_step_bytes(bytes, &iges_decoder(bytes)).map_err(IoError::Invalid)?
     } else {

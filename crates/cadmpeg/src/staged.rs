@@ -18,6 +18,30 @@ use cadmpeg_ir::document::CadIr;
 
 use crate::records;
 
+pub use cadmpeg_codec_nx::{ExternalAssembly, ExternalAssemblyLengthUnit, ExternalOccurrence};
+
+/// Read the source-bound external occurrence roster of an assembly-only NX file.
+/// The caller supplies the original bytes and controls access to child files.
+pub fn nx_external_assembly(name: &str, bytes: &[u8], limit: u64) -> Result<Option<ExternalAssembly>, String> {
+    solidcraft_kernel::guard("NX external occurrences", || {
+        let (_, decoded) = decode(name, "prt", bytes, &["nx"], limit).map_err(solidcraft_kernel::KernelError::Invalid)?;
+        let assembly = cadmpeg_codec_nx::external_assembly(decoded.ir()).map_err(|e| solidcraft_kernel::KernelError::Invalid(e.to_string()))?;
+        for loss in &decoded.report().losses {
+            if crate::native_compat::convert::geometry_loss(loss)
+                && !(assembly.is_some()
+                    && matches!(
+                        loss.code.local_code(),
+                        "assembly.components-external" | "assembly.placement-frame-unresolved" | "assembly.occurrences-unresolved"
+                    ))
+            {
+                return Err(solidcraft_kernel::KernelError::Invalid(format!("{name}: {}: {}", loss.code, loss.message)));
+            }
+        }
+        Ok(assembly)
+    })
+    .map_err(|e| e.to_string())
+}
+
 /// `bytes` (a file called `name`, extension `ext`) decoded with the codec cadmpeg detects from the
 /// bytes, else the one the extension names, if it is one of `codecs` (cadmpeg codec ids), under
 /// decode caps scaled with the size limit `max_bytes`. Returns the codec id and the whole model.
@@ -111,4 +135,42 @@ pub fn step_records(name: &str, bytes: &[u8], system: &str, max_bytes: u64) -> R
     let (records, warnings, _) =
         records::records_of(name, &codec, ir, &report, bytes, max_bytes, &|_| system.to_string(), true, false).map_err(|e| e.to_string())?;
     Ok((records, warnings))
+}
+
+/// Restate a single complete stored NX body as STEP AP214. The caller must
+/// explicitly select saved body geometry when the active state is unresolved.
+pub fn nx_saved_snapshot_step(name: &str, bytes: &[u8], limit: u64) -> Result<(String, Vec<String>), String> {
+    use crate::native_compat::convert::{decode as decode_geometry, geometry_loss, ir_to_step};
+    use cadmpeg_ir::report::Severity;
+    use solidcraft_kernel::KernelError;
+
+    solidcraft_kernel::guard("NX saved body", || {
+        let (format, decoded) = decode_geometry(name, "prt", bytes, &["nx"], limit).map_err(KernelError::Invalid)?;
+        let (ir, report, fidelity) = decoded.into_parts();
+        let mut has_snapshot = false;
+        let mut warnings = vec!["Imported the stored NX body. Its active or displayed state and editable feature history were not verified.".into()];
+        for loss in &report.losses {
+            if loss.code.local_code() == "geometry.saved-body-snapshot" {
+                has_snapshot = true;
+            }
+            if geometry_loss(loss) && (loss.code.local_code() != "feature.suppression-unresolved" || loss.severity >= Severity::Error) {
+                return Err(KernelError::Invalid(format!("{name}: {}: {}", loss.code, loss.message)));
+            }
+            warnings.push(format!("{}: {}", loss.code, loss.message));
+        }
+        if !report.geometry_transferred() || !has_snapshot {
+            return Err(KernelError::Invalid(format!("{name}: saved-body import requires one complete closed body in one bound Parasolid stream")));
+        }
+        let (mut step, warnings) = ir_to_step(name, bytes.len(), &format, &ir, Some(&fidelity), warnings, limit).map_err(KernelError::Invalid)?;
+        // The Import feature embeds this generated STEP text in the design.
+        // Preserve the origin of the solid when the design is reopened.
+        let header = "FILE_DESCRIPTION((";
+        let at = step.find(header).ok_or_else(|| KernelError::Invalid("missing description in generated STEP header".into()))?;
+        step.insert_str(at + header.len(), "'Saved NX body with unverified active feature state',");
+        Ok((step, warnings))
+    })
+    .map_err(|error| match error {
+        KernelError::Invalid(message) => message,
+        error => error.to_string(),
+    })
 }

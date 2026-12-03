@@ -539,6 +539,7 @@ struct Acts {
     design_folder: bool,
     enter: Option<PathBuf>,
     open: Option<PathBuf>,
+    open_options: Option<PathBuf>,
     insert: Option<PathBuf>,
     select: Option<PathBuf>,
 }
@@ -646,6 +647,9 @@ fn take(app: &mut SolveApp, ctx: &egui::Context, acts: Acts) {
     }
     if let Some(p) = acts.open {
         crate::home::open_recent(app, &p.to_string_lossy());
+    }
+    if let Some(p) = acts.open_options {
+        crate::import_options::show_for_file(app, &p.to_string_lossy(), false);
     }
 }
 
@@ -1014,10 +1018,17 @@ fn list_view(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &[
                 insert_item.aliases.push("library:menu_insert".into());
                 let mut open_item = crate::ui_kit::Item::action("library:menu_open", tr!("parts_library.open"), "");
                 open_item.aliases.push("library:menu_open".into());
-                if let Some(picked) = crate::ui_kit::Menu::context_items(&r, &[insert_item, open_item]) {
+                let picked = if e.kind == Kind::Nx {
+                    let options = crate::ui_kit::Item::action("library:nx_import_options", tr!("Import options"), "");
+                    crate::ui_kit::Menu::context_items(&r, &[insert_item, open_item, options])
+                } else {
+                    crate::ui_kit::Menu::context_items(&r, &[insert_item, open_item])
+                };
+                if let Some(picked) = picked {
                     match picked.id.as_str() {
                         "library:menu_insert" => acts.insert = Some(e.path.clone()),
                         "library:menu_open" => acts.open = Some(e.path.clone()),
+                        "library:nx_import_options" => acts.open_options = Some(e.path.clone()),
                         _ => {}
                     }
                 }

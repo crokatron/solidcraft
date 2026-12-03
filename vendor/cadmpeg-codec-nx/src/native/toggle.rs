@@ -42,6 +42,12 @@ pub(super) struct SavedToggleEntry {
     source_offset: u64,
 }
 
+impl SavedToggleEntry {
+    pub(super) fn is_off(&self) -> bool {
+        self.state == SavedToggleState::Off
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
     static ENTRY_CLONE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

@@ -1403,11 +1403,51 @@ pub(super) fn try_decode_geometry(
         &ir,
         &model,
     )?;
+    let complete_saved_body = topology_losses.is_empty() && has_complete_saved_body(scan, &parsed, &ir, &model);
     for losses in [carrier_refusals, topology_losses, native_losses] {
         report.losses.extend(losses);
     }
+    if complete_saved_body {
+        report.losses.push(NxLossCode::StoredBodySnapshot.note(
+            "One fully framed Parasolid body is bound to a saved NX segment and transferred as a closed solid."
+        ));
+    }
     report_untransferred_streams(scan, &mut report, crate::native::TypedNative::Available);
     Ok(Some((ir, report, annotations, unknowns)))
+}
+
+/// Admit a stored body only when the source stream's framing, binding, and
+/// topology all agree. The saved segment binding does not imply active state.
+fn has_complete_saved_body(
+    scan: &Scan<'_>,
+    parsed: &crate::native::substrate::ParsedStreams<'_>,
+    ir: &CadIr,
+    model: &crate::native::model::NativeModel,
+) -> bool {
+    use crate::parasolid::{ParasolidSubtype, StreamBody};
+
+    let mut streams = scan.streams.iter().enumerate().filter(|(_, stream)| stream.kind().is_parasolid());
+    let Some((index, stream)) = streams.next() else {
+        return false;
+    };
+    let [body] = ir.model.bodies.as_slice() else {
+        return false;
+    };
+    if streams.next().is_some()
+        || !matches!(stream.body, StreamBody::Parasolid { subtype: ParasolidSubtype::Plain, .. })
+        || !model.has_unique_plain_body_binding(index)
+        || !ir.model.occurrences.is_empty()
+        || body.kind != BodyKind::Solid
+        || body_stream_index(&body.id) != Some(index)
+    {
+        return false;
+    }
+    let graph = &parsed.stream(index).graph;
+    matches!(graph.record_starts(), crate::intersection::RecordStarts::Nodes { .. })
+        && graph.of_kind(NodeKind::Body).count() == 1
+        && graph.has_complete_body_topology()
+        && graph.body_shape_shells().count() == ir.model.shells.len()
+        && graph.body_shape_face_count() == ir.model.faces.len()
 }
 
 fn extend_endpoint_witnesses(target: &mut EndpointWitnesses, source: EndpointWitnesses) {

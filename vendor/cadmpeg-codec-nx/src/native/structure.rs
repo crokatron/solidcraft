@@ -5,9 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use cadmpeg_core::decode::View;
 use cadmpeg_core::CodecError;
+use cadmpeg_ir::native::bytes::NativeBytes;
 
 use crate::container::Container;
 use crate::layout::fastload_structure_envelope as envelope;
+use crate::native::assembly_placement::read_compact_transform;
 use crate::native::om::object_uuid::ObjectUuidValue;
 
 pub(crate) mod occurrences;
@@ -17,7 +19,13 @@ use uuid_group_members::UuidGroupMembers;
 
 const ENTRY_NAME: &str = "/Root/FastLoad/Structure";
 const ROSTER_ANCHOR: &[u8] = &[1, 2, 0x42, 0, 1, 2, 4];
+const INHERITED_ROSTER_ANCHOR: &[u8] = &[1, 2, 0x43, 1, 2, 0x42];
 const MODEL_FRAME: &[u8] = &[4, 7, b'M', b'O', b'D', b'E', b'L', 0];
+const TRANSFORM_LANE: &[u8] = &[0, 1, 3, 0x43, 0xff, 1];
+const COMPACT_TRANSFORM_ATOMS: usize = 9;
+// Nine atoms per placement, with a one-byte count plus one.
+const MAX_COMPACT_TRANSFORMS: usize = 28;
+const MAX_TRANSFORM_BYTES: usize = COMPACT_TRANSFORM_ATOMS * 8;
 
 /// One reusable component prototype named by the fast-load structure roster.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +62,7 @@ pub(super) struct FastLoadComponentUuid {
 enum OccurrenceLaneForm {
     Base,
     Extended,
+    Inherited,
 }
 
 impl TryFrom<u8> for OccurrenceLaneForm {
@@ -63,7 +72,8 @@ impl TryFrom<u8> for OccurrenceLaneForm {
         match value {
             0 => Ok(Self::Base),
             1 => Ok(Self::Extended),
-            _ => Err("occurrence_lane_form: expected 0 or 1"),
+            2 => Ok(Self::Inherited),
+            _ => Err("occurrence_lane_form: expected 0, 1, or 2"),
         }
     }
 }
@@ -73,6 +83,7 @@ impl From<OccurrenceLaneForm> for u8 {
         match value {
             OccurrenceLaneForm::Base => 0,
             OccurrenceLaneForm::Extended => 1,
+            OccurrenceLaneForm::Inherited => 2,
         }
     }
 }
@@ -155,6 +166,15 @@ pub(super) struct FastLoadComponentOccurrence {
     source_entry: String,
     /// Absolute file offset of the prototype index.
     pub(super) source_offset: u64,
+    /// Serialized two-column placement at this index of the arrangement lane.
+    compact_transform: Option<CompactTransform>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CompactTransform {
+    Raw(NativeBytes),
+    Unresolved,
 }
 
 impl FastLoadComponentOccurrence {
@@ -165,6 +185,19 @@ impl FastLoadComponentOccurrence {
 
     pub(super) fn prototype_index(&self) -> usize {
         self.prototype_index.ordinal()
+    }
+
+    pub(super) fn has_compact_transform(&self) -> bool {
+        self.compact_transform.is_some()
+    }
+
+    pub(super) fn compact_transform(&self) -> Option<[f64; 12]> {
+        let Some(CompactTransform::Raw(raw)) = self.compact_transform.as_ref() else {
+            return None;
+        };
+        let mut view = View::over_retained(raw.as_ref());
+        let matrix = read_compact_transform(&mut view)?;
+        view.unread().is_empty().then_some(matrix)
     }
 }
 
@@ -181,6 +214,8 @@ pub(in crate::native) struct FastLoadComponentOccurrenceWire {
     uuid_source_offset: u64,
     source_entry: String,
     source_offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compact_transform: Option<CompactTransform>,
 }
 impl TryFrom<FastLoadComponentOccurrenceWire> for FastLoadComponentOccurrence {
     type Error = &'static str;
@@ -195,9 +230,15 @@ impl TryFrom<FastLoadComponentOccurrenceWire> for FastLoadComponentOccurrence {
             uuid_source_offset: wire.uuid_source_offset,
             source_entry: wire.source_entry,
             source_offset: wire.source_offset,
+            compact_transform: wire.compact_transform,
         };
         if wire.prototype != occurrence.prototype() {
             return Err("FastLoadComponentOccurrence.prototype disagrees with prototype_index");
+        }
+        if matches!(occurrence.compact_transform, Some(CompactTransform::Raw(_)))
+            && occurrence.compact_transform().is_none()
+        {
+            return Err("FastLoadComponentOccurrence.compact_transform is incomplete or invalid");
         }
         Ok(occurrence)
     }
@@ -218,6 +259,7 @@ impl From<(&FastLoadComponentOccurrence, OccurrenceLaneForm)> for FastLoadCompon
             uuid_source_offset: value.uuid_source_offset,
             source_entry: value.source_entry.clone(),
             source_offset: value.source_offset,
+            compact_transform: value.compact_transform.clone(),
         }
     }
 }
@@ -357,8 +399,8 @@ pub(super) fn fast_load_component_roster(
         return Ok((Vec::new(), Vec::new(), FastLoadOccurrences::default()));
     };
 
-    // Every admitted roster has one of two structural anchors before the
-    // complete counted lanes. Search for both before invoking the parser;
+    // Every admitted roster has a structural anchor before the complete
+    // counted lanes. Search for those before invoking the parser;
     // trying the parser at every byte makes a large opaque structure stream
     // quadratic in its candidate count. A MODEL roster can match both anchors;
     // repeated starts produce the same parse and do not alter span selection.
@@ -377,6 +419,16 @@ pub(super) fn fast_load_component_roster(
                 .filter_map(|(offset, window)| {
                     (window == MODEL_FRAME)
                         .then(|| offset.checked_sub(2))
+                        .flatten()
+                }),
+        )
+        .chain(
+            payload
+                .windows(INHERITED_ROSTER_ANCHOR.len())
+                .enumerate()
+                .filter_map(|(offset, window)| {
+                    (window == INHERITED_ROSTER_ANCHOR)
+                        .then(|| offset.checked_add(INHERITED_ROSTER_ANCHOR.len()))
                         .flatten()
                 }),
         )
@@ -431,6 +483,7 @@ pub(super) fn fast_load_component_roster(
     let markers = lane_bytes(candidate.occurrence_markers_offset)?;
     let prototype_indices = lane_bytes(candidate.occurrences_offset)?;
     let uuid_indices = lane_bytes(candidate.uuid_indices_offset)?;
+    let compact_transforms = compact_transforms(payload, &candidate);
     let mut records = Vec::new();
     for (ordinal, ((marker, prototype_index), uuid_index)) in markers
         .iter()
@@ -469,10 +522,66 @@ pub(super) fn fast_load_component_roster(
             uuid_source_offset: roster_offset(entry_offset, uuid_offset)?,
             source_entry: entry.name.clone(),
             source_offset: roster_offset(entry_offset, occurrence_offset)?,
+            compact_transform: match &compact_transforms {
+                CompactTransformLane::Absent => None,
+                CompactTransformLane::Frames(frames) => frames
+                    .get(ordinal)
+                    .map(|bytes| CompactTransform::Raw(NativeBytes::new(bytes.to_vec()))),
+                CompactTransformLane::Unresolved => Some(CompactTransform::Unresolved),
+            },
         });
     }
     let occurrences = FastLoadOccurrences::from_decoded(candidate.occurrence_lane_form, records)?;
     Ok((prototypes, uuids, occurrences))
+}
+
+enum CompactTransformLane<'a> {
+    Absent,
+    Frames(Vec<&'a [u8]>),
+    Unresolved,
+}
+
+/// A counted transform lane immediately precedes the base roster anchor.
+/// Each group of nine atoms shares the marker, prototype and UUID lane index.
+fn compact_transforms<'a>(payload: &'a [u8], candidate: &Candidate) -> CompactTransformLane<'a> {
+    if candidate.occurrence_lane_form != OccurrenceLaneForm::Base {
+        return CompactTransformLane::Absent;
+    }
+    let Some(anchor) = candidate.start.checked_sub(4) else {
+        return CompactTransformLane::Absent;
+    };
+    if !payload[anchor..].starts_with(ROSTER_ANCHOR) {
+        return CompactTransformLane::Absent;
+    }
+    let max_frames = candidate.occurrence_count.min(MAX_COMPACT_TRANSFORMS);
+    let start = anchor.saturating_sub(TRANSFORM_LANE.len() + 1 + max_frames * MAX_TRANSFORM_BYTES);
+    let lead = &payload[start..anchor];
+    let Some(header) = lead
+        .windows(TRANSFORM_LANE.len())
+        .rposition(|window| window == TRANSFORM_LANE)
+    else {
+        return CompactTransformLane::Absent;
+    };
+    match compact_frames(
+        &lead[header + TRANSFORM_LANE.len()..],
+        candidate.occurrence_count,
+    ) {
+        Some(frames) => CompactTransformLane::Frames(frames),
+        None => CompactTransformLane::Unresolved,
+    }
+}
+
+fn compact_frames(bytes: &[u8], occurrences: usize) -> Option<Vec<&[u8]>> {
+    let (&count, values) = bytes.split_first()?;
+    (decoded_count(count) == Some(occurrences * COMPACT_TRANSFORM_ATOMS)).then_some(())?;
+    let mut view = View::over_retained(values);
+    let mut frames = Vec::new();
+    for _ in 0..occurrences {
+        let start = view.position();
+        read_compact_transform(&mut view)?;
+        frames.push(&values[start..view.position()]);
+    }
+    view.unread().is_empty().then_some(frames)
 }
 
 fn framed_payload(bytes: &[u8]) -> Option<&[u8]> {
@@ -499,10 +608,25 @@ fn parse_candidate(bytes: &[u8], start: usize) -> Option<Candidate> {
             }
         }
         first_metadata_nonempty.then_some(())?;
-        take(bytes, &mut at, 2)?.eq(&[1, 3]).then_some(())?;
-        let occurrence_lane_form =
-            OccurrenceLaneForm::try_from(*take(bytes, &mut at, 1)?.first()?).ok()?;
-        take(bytes, &mut at, 1)?.eq(&[0]).then_some(())?;
+        let inherited = start
+            .checked_sub(INHERITED_ROSTER_ANCHOR.len())
+            .and_then(|anchor| bytes.get(anchor..start))
+            == Some(INHERITED_ROSTER_ANCHOR);
+        let occurrence_lane_form = if inherited {
+            take(bytes, &mut at, 5)?
+                .eq(&[1, 4, 1, 0, 0])
+                .then_some(())?;
+            OccurrenceLaneForm::Inherited
+        } else {
+            take(bytes, &mut at, 2)?.eq(&[1, 3]).then_some(())?;
+            let form = OccurrenceLaneForm::try_from(*take(bytes, &mut at, 1)?.first()?).ok()?;
+            take(bytes, &mut at, 1)?.eq(&[0]).then_some(())?;
+            matches!(
+                form,
+                OccurrenceLaneForm::Base | OccurrenceLaneForm::Extended
+            )
+            .then_some(form)?
+        };
 
         take(bytes, &mut at, 1)?.eq(&[1]).then_some(())?;
         let occurrence_count = decoded_count(*take(bytes, &mut at, 1)?.first()?)?;
