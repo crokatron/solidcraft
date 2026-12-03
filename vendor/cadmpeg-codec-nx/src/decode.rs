@@ -92,7 +92,7 @@ pub(crate) fn decode<'a>(ctx: &DecodeContext<'a>, root: View<'a>) -> Result<Deco
     let mut admitted_entities = 0_u64;
     if ctx.container_only() {
         let (ir, annotations, unknowns, native_losses) = build_metadata_ir(ctx, &scan, &dialects)?;
-        let mut body = build_container_body(&scan, dialect_losses, notes);
+        let mut body = build_container_body(&scan, &ir, dialect_losses, notes);
         body.transfer = cadmpeg_ir::report::decode::DecodeTransfer::ContainerOnly {};
         body.losses.extend(native_losses);
         report_untransferred_streams(&scan, &mut body, TypedNative::ContainerOnly);
@@ -111,7 +111,7 @@ pub(crate) fn decode<'a>(ctx: &DecodeContext<'a>, root: View<'a>) -> Result<Deco
     }
 
     let (ir, annotations, unknowns, native_losses) = build_metadata_ir(ctx, &scan, &dialects)?;
-    let mut body = build_container_body(&scan, dialect_losses, notes);
+    let mut body = build_container_body(&scan, &ir, dialect_losses, notes);
     body.losses.extend(native_losses);
     report_untransferred_streams(&scan, &mut body, TypedNative::Available);
     decoded(ctx, ir, body, annotations, unknowns, &mut admitted_entities)
@@ -301,15 +301,26 @@ fn build_metadata_ir(
 
 fn build_container_body(
     scan: &Scan,
+    ir: &cadmpeg_ir::document::CadIr,
     dialect_losses: Vec<LossNote>,
     notes: Vec<String>,
 ) -> cadmpeg_ir::codec::DecodeBody {
-    let assembly = scan.container.has_external_references() && !scan.has_parasolid();
+    let has_components = ir
+        .native
+        .namespace("nx")
+        .and_then(|namespace| namespace.arenas().get("fast_load_component_occurrences"))
+        .is_some_and(|records| !records.is_empty());
+    let assembly = !scan.has_parasolid()
+        && (has_components || scan.container.has_distinct_external_part_names());
 
     let loss = if assembly {
         NxLossCode::AssemblyComponentsExternal.note(
-            "No inline Parasolid geometry: this is an assembly .prt. Component geometry \
-             lives in external child .prt files named in EXTREFSTREAM.",
+            "No inline Parasolid geometry was found. NX component or part-reference records \
+             point to external .prt files.",
+        )
+    } else if !scan.has_parasolid() {
+        NxLossCode::GeometryNotTransferred.note(
+            "No embedded Parasolid geometry was found in this NX part. No solid bodies were transferred.",
         )
     } else {
         NxLossCode::GeometryNotTransferred.note(

@@ -104,9 +104,9 @@ pub(super) fn summarize(
             );
         }
     }
-    if !scan.has_parasolid() && c.has_external_references() {
+    if !scan.has_parasolid() && c.has_distinct_external_part_names() {
         notes.push(
-            "no inline Parasolid geometry (assembly .prt: geometry in external child parts)"
+            "no inline Parasolid geometry; distinct .prt names were found in external-reference records"
                 .to_string(),
         );
     }

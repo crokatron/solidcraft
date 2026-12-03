@@ -29,6 +29,7 @@ use crate::test_support::test_deltas::topology_with_extended_internal_topology_r
 use crate::test_support::test_deltas::topology_with_fully_extended_geometry_headers;
 use crate::test_support::test_deltas::trimmed_topology_partition_stream;
 use crate::test_support::test_prt::assembly_prt;
+use crate::test_support::test_prt::assembly_with_external_paths;
 use crate::test_support::test_prt::large_xmt_headers;
 use crate::test_support::test_prt::prt_with_indexed_om_section;
 use crate::test_support::test_prt::prt_with_missing_active_body_record;
@@ -809,14 +810,37 @@ fn decode_tracks_geometry_envelope_escape_shift() {
 
 #[test]
 fn decode_assembly_reports_external_dependency() {
-    let mut cur = Cursor::new(assembly_prt());
+    let mut cur = Cursor::new(assembly_with_external_paths());
     let result = NxCodec.decode(&mut cur, &DecodeOptions::default()).unwrap();
     assert!(!result.report().geometry_transferred());
     assert!(result
         .report()
         .losses
         .iter()
-        .any(|l| l.message.contains("assembly")));
+        .any(|loss| loss.code.local_code() == "assembly.components-external"));
+}
+
+#[test]
+fn decode_external_reference_header_or_self_names_do_not_establish_assembly() {
+    let self_references = prt_with_named_payloads(&[(
+        "/Root/UG_PART/ExternalReferences",
+        b"EXTREFSTREAM\x01\x02\x00\x00\x00\x08\x00part.prt\x08\x00PART.PRT".to_vec(),
+    )]);
+    for input in [assembly_prt(), self_references] {
+        let result = NxCodec
+            .decode(&mut Cursor::new(input), &DecodeOptions::default())
+            .unwrap();
+        assert!(!result.report().geometry_transferred());
+        assert!(result.report().losses.iter().any(|loss| {
+            loss.code.local_code() == "geometry.not-transferred"
+                && loss.message.contains("No embedded Parasolid geometry")
+        }));
+        assert!(!result
+            .report()
+            .losses
+            .iter()
+            .any(|loss| loss.code.local_code() == "assembly.components-external"));
+    }
 }
 
 #[test]

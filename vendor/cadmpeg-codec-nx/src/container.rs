@@ -261,13 +261,18 @@ impl<'a> Container<'a> {
             .count()
     }
 
-    pub(crate) fn has_external_references(&self) -> bool {
-        for entry in &self.entries {
-            if entry.name.contains("ExternalReferences") {
-                return true;
-            }
-        }
-        false
+    /// NX also lists the owning part in its external-reference tables.
+    pub(crate) fn has_distinct_external_part_names(&self) -> bool {
+        let references = self.external_reference_strings();
+        let mut part_names = references.iter().filter_map(|(entry, _, path)| {
+            (entry.content() == EntryContent::ExternalReferences).then_some(())?;
+            let filename = path.rsplit(['/', '\\']).next()?;
+            let (stem, extension) = filename.rsplit_once('.')?;
+            (!stem.trim().is_empty() && extension.eq_ignore_ascii_case("prt")).then_some(filename)
+        });
+        part_names.next().is_some_and(|first| {
+            part_names.any(|name| !name.eq_ignore_ascii_case(first))
+        })
     }
 
     /// Return an absolute source span only when it is wholly owned by one
